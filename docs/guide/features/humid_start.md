@@ -67,11 +67,12 @@ Warm-up ends when the first of these happens:
   ambient reading;
 - 60 minutes have passed.
 
-The tube is then released to its setting. The humidity model keeps aiming for
-that setting until the measured tube is within 1 °C of it (at most 5 minutes).
-Without this, the model would switch to the lower measured tube temperature at
-that moment, ask for less moisture, and the plate would cool by several degrees
-before recovering.
+The tube is then released to its setting. If the tube was held back, the
+humidity model keeps aiming for that setting until the measured tube is within
+1 °C of it (at most 5 minutes). Without this, the model would switch to the
+lower measured tube temperature at that moment, ask for less moisture, and the
+plate would cool by several degrees before recovering. If the tube was never
+held back, the humidity model behaves as stock.
 
 ## When warm-up restarts
 

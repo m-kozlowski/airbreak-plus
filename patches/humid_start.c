@@ -14,9 +14,9 @@
  * tube reaches it.
  *
  * The cap ends once it reaches HTS, the plate stops rising, or the warm-up
- * time limit expires. The stock model keeps aiming for HTS until the measured
- * tube is within a degree of it, so the plate does not cool when the tube is
- * released.
+ * time limit expires. If a cap was applied, the stock model keeps aiming for
+ * HTS until the measured tube is within a degree of it, so the plate does not
+ * cool when the tube is released. Without a cap the reference stays stock.
  */
 #include "s10_vars.h"
 #include "humidity_model.h"
@@ -90,6 +90,8 @@ struct state {
     unsigned minutes;
     unsigned done;
     unsigned capping;
+    /* A cap was applied in this session; only then does the hand-off hold. */
+    unsigned capped;
     /* The tube setting and target RH last seen; a change restarts the check. */
     float setpoints;
     float last_plate;
@@ -129,6 +131,7 @@ static float cap_floor(void)
 static void restart(struct state *s, float plate)
 {
     s->done = 0;
+    s->capped = 0;
     s->minutes = 0;
     s->last_plate = plate;
     humidity_coeffs_read(&s->coeffs);
@@ -192,8 +195,10 @@ float start(struct obj *inputs)
         restart(s, plate);
     s->setpoints = set + target_rh;
     millisecond_timer_init(s->seen, 0);
-    /* After warm-up the reference stays at HTS until the tube has caught up. */
-    s->capping = s->done &&
+    /* After a capped warm-up the reference stays at HTS until the tube has
+     * caught up. A warm-up that never capped leaves the reference stock.
+     */
+    s->capping = s->done && s->capped &&
                  variable_get_by_id(VAR_ID_HTT) < set * 10.0f - 10.0f * HANDOFF_MARGIN &&
                  !millisecond_timer_expired(s->sample, HANDOFF_MS);
     if (s->done || !call_i(inputs, INPUT_HUMIDIFIER_ACTIVE) ||
@@ -245,6 +250,7 @@ float start(struct obj *inputs)
         return set;
     }
     s->capping = 1;
+    s->capped = 1;
     /* Lead the cap while the tube is below it, so the heater works harder. */
     float gap = limit - climate_reference_temperature_get(sensors);
     if (gap > 0.0f)
