@@ -11,8 +11,9 @@ Build with `--patch-humid-start y`, or tick Humid Start in AirBreaker. It is off
 by default and requires font repacking (on by default). Humid Start has no menu
 setting: the patch is the switch. To turn it off, build and flash without it.
 
-- It only acts while a humidifier is attached and climate control is Auto with
-  a heated tube. In any other case the tube behaves as stock.
+- It only acts while a humidifier is attached, climate control is Auto with a
+  heated tube, and Tube Temperature is set to a temperature, not to Auto. In
+  any other case, including Tube Temperature on Auto, the tube behaves as stock.
 - [Min Tube](#min-tube) is chosen when patching. The
   [plate coupling](#plate-coupling) is fixed at 0.25.
 - Humid Start does not use the fonts: the requirement is only for free space
@@ -46,8 +47,8 @@ the target later.
   tube is above the cap.
 - The humidity model keeps aiming for the full tube temperature, so the plate
   heats at full demand.
-- It applies only to Auto climate control with a heated tube and the humidifier
-  active.
+- It applies only to Auto climate control with a heated tube, Tube
+  Temperature set to a temperature (not Auto), and the humidifier active.
 - How fast the tube warms depends on how far its setpoint is above the measured
   temperature. A setpoint only 1 to 3 °C above the tube heats it slowly (about
   0.3 to 0.6 °C per minute in tests); a released tube heated at about 2 °C per
