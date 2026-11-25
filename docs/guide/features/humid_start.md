@@ -45,8 +45,10 @@ the target later.
 - The cap is never lower than 16 °C, the lowest tube setting, or the
   [Min Tube](#min-tube) setting. The tube heater stays off while the measured
   tube is above the cap.
-- The humidity model keeps aiming for the full tube temperature, so the plate
-  heats at full demand.
+- While the tube is held back, the humidifier heats at full power, as it does
+  on the highest Manual humidity level, so the water warms sooner. The plate
+  still stops at its normal limit. After warm-up the humidifier works as stock
+  again.
 - It applies only to Auto climate control with a heated tube, Tube
   Temperature set to a temperature (not Auto), and the humidifier active.
 - How fast the tube warms depends on how far its setpoint is above the measured

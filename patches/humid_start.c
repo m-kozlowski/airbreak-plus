@@ -4,7 +4,8 @@
  * starts, long before the plate has heated the water, so early air is warm and
  * dry. While the plate warms, cap the tube setpoint where the estimated moisture
  * the chamber adds (humidity_model.h) gives the target RH, and let the stock
- * model aim for HTS so the plate keeps heating at full demand. The cap is never
+ * model aim for WARMUP_REFERENCE so the plate heats at full power and the water
+ * warms sooner. The cap is never
  * below the lowest tube setting (16 degC) or the Min Tube setting.
  *
  * The tube heater works in proportion to the gap between its setpoint and the
@@ -56,6 +57,13 @@ enum {
  * setpoint is never above HTS, so the tube never heats faster than stock.
  */
 #define TRACK_GAIN 4.0f
+/* The temperature the stock humidity model aims for while the tube is capped,
+ * degC: the stock Manual reference for the highest humidity level with a
+ * heated tube. Above every tube setting, so the model asks for full heater
+ * power; the stock plate limit (about 63-68 degC) still applies. After warm-up
+ * the model aims for HTS during the hand-off, then stock.
+ */
+#define WARMUP_REFERENCE 37.0f
 /* How close the measured tube must get to HTS before the stock reference
  * temperature takes over again, degC.
  */
@@ -243,6 +251,6 @@ float humid_start_reference(struct obj *sensors)
     struct obj *inputs = (struct obj *)((u8 *)sensors + SENSORS_TO_INPUTS);
     struct state *s = state_of(inputs, 0);
     if (s && s->capping && auto_with_tube(inputs))
-        return climate_tube_setpoint_get(inputs);
+        return s->done ? climate_tube_setpoint_get(inputs) : WARMUP_REFERENCE;
     return climate_reference_temperature_get(sensors);
 }
