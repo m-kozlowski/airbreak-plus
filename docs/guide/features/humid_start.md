@@ -106,7 +106,7 @@ smaller of two bounds:
 | Bound | Estimate | Fits |
 |-------|----------|------|
 | Plate | the saturation humidity gained from `ambient` to `ambient + coupling × (plate − ambient)`; nothing while the plate is at room temperature | while the water heats |
-| Heater power | `(duty − k0) / (k1 × flow)`, with the measured duty `HPM` and average blower flow `AFL` | once the water is warm |
+| Heater power | `(duty − k0) / (k1 × flow)`, with the heater power currently applied (`PPA`) and average blower flow `AFL` | once the water is warm |
 
 The room's own moisture is added to the smaller bound. `k0` and `k1` are read at
 runtime, so each device uses its own calibration. Stock only runs its model at 8

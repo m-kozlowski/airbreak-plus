@@ -225,7 +225,7 @@ float start(struct obj *inputs)
 
     float outlet = humidity_outlet(&s->coeffs, plate, ambient,
                                    call_f(sensors, SENSOR_AMBIENT_RH),
-                                   variable_get_by_id(VAR_ID_HPM) * 0.01f,
+                                   variable_get_by_id(VAR_ID_PPA) * 0.01f,
                                    variable_get_by_id(VAR_ID_AFL) * 0.01f,
                                    HUMIDITY_PLATE_COUPLING);
     /* Without a usable estimate (a sensor reading NaN) the tube behaves as stock
