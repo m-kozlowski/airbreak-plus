@@ -15,7 +15,7 @@ setting: the patch is the switch. To turn it off, build and flash without it.
   heated tube, and Tube Temperature is set to a temperature, not to Auto. In
   any other case, including Tube Temperature on Auto, the tube behaves as stock.
 - [Min Tube](#min-tube) is chosen when patching. The
-  [plate coupling](#plate-coupling) is fixed at 0.25.
+  [plate coupling](#plate-coupling) is fixed at 0.27.
 - Humid Start does not use the fonts: the requirement is only for free space
   in the firmware, which font repacking provides.
 
@@ -132,7 +132,7 @@ to pick up moisture. It scales the plate bound, so it only matters while the
 plate bound is the smaller one: during the first minutes. It has no effect once
 the heater-power bound takes over.
 
-The value is **0.25**. Several values were tried in tests, and 0.25 seemed the
+The value is **0.27**. Several values were tried in tests, and 0.27 seemed the
 most accurate, but it has not been measured with a hygrometer.
 
 - **Lower values** estimate less moisture while the plate warms, so the cap is

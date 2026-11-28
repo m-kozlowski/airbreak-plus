@@ -42,8 +42,8 @@ extern int humidity_model_coefficients_get(void *unused, float *k0, float *k1,
  * risk); higher values let the tube warm sooner (drier early air). Sensible
  * range 0.10-1.00.
  *
- * 0.25 was chosen from several values tried in tests as the one that seemed most
- * accurate; it has not been measured with a hygrometer. In those tests (with a
+ * 0.27 was chosen from several values tried in tests as the one that seemed most
+ * accurate; it has not been measured with a hygrometer. In earlier tests (with a
  * partly filled chamber) the power bound took over after about 2-3 minutes at
  * 0.30, 4-5 minutes at 0.25 and 7 minutes at 0.20; 0.30 left the estimate flat
  * while the plate was still heating. The tube temperature over the first 15
@@ -60,7 +60,7 @@ extern int humidity_model_coefficients_get(void *unused, float *k0, float *k1,
  * setting, target RH and water level until the tube condenses near the mask,
  * then keep the previous value.
  */
-#define HUMIDITY_PLATE_COUPLING 0.25f
+#define HUMIDITY_PLATE_COUPLING 0.27f
 
 /* Stock saturation absolute humidity, g/m3. */
 static __attribute__((noinline)) float ah_sat(float t)
