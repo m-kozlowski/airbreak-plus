@@ -51,14 +51,9 @@ the target later.
   again.
 - It applies only to Auto climate control with a heated tube, Tube
   Temperature set to a temperature (not Auto), and the humidifier active.
-- How fast the tube warms depends on how far its setpoint is above the measured
-  temperature. A setpoint only 1 to 3 °C above the tube heats it slowly (about
-  0.3 to 0.6 °C per minute in tests); a released tube heated at about 2 °C per
-  minute. With the setpoint equal to the cap, the tube would lag below the cap
-  and the RH would read above the target. So while the tube is below the cap,
-  the setpoint leads the cap by four times the remaining gap, never above the
-  tube setting. The heater works harder and the tube follows the cap closely.
-  The lead falls back to zero as the tube reaches the cap.
+- The tube setpoint is the cap itself. The tube heater works in proportion to
+  how far the setpoint is above the tube, so the tube can lag a little below the
+  cap while the cap rises.
 
 ## When warm-up ends
 

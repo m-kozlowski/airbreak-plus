@@ -8,11 +8,7 @@
  * warms sooner. The cap is never
  * below the lowest tube setting (16 degC) or the Min Tube setting.
  *
- * The tube heater works in proportion to the gap between its setpoint and the
- * measured tube, so a tube just below the cap barely heats and lags behind it.
- * While the tube is below the cap the setpoint therefore leads the cap by
- * four times the remaining gap, never above HTS, and falls back to the cap as the
- * tube reaches it.
+ * The tube setpoint is the cap itself.
  *
  * The cap ends once it reaches HTS or the warm-up time limit expires. A plate
  * that rises only slowly is still heating the water, so the cap keeps
@@ -53,10 +49,6 @@ enum {
 
 /* The lowest tube temperature setting, degC. */
 #define MIN_TUBE_TEMP 16.0f
-/* Setpoint lead over the cap, as a multiple of the tube's gap below it. The
- * setpoint is never above HTS, so the tube never heats faster than stock.
- */
-#define TRACK_GAIN 4.0f
 /* The temperature the stock humidity model aims for while the tube is capped,
  * degC: the stock Manual reference for the highest humidity level with a
  * heated tube. Above every tube setting, so the model asks for full heater
@@ -238,11 +230,7 @@ float start(struct obj *inputs)
     }
     s->capping = 1;
     s->capped = 1;
-    /* Lead the cap while the tube is below it, so the heater works harder. */
-    float gap = limit - climate_reference_temperature_get(sensors);
-    if (gap > 0.0f)
-        limit += TRACK_GAIN * gap;
-    return limit < set ? limit : set;
+    return limit;
 }
 
 /* Replaces the sensors' humidity-model reference temperature. */
