@@ -101,6 +101,7 @@ UART:
 | Guide | Content |
 |-------|---------|
 | [WSL2 setup (Windows)](wsl_setup.md) | Bootstrapping the build environment on Windows |
+| [macOS setup](macos_setup.md) | Bootstrapping the build environment on macOS |
 | [Disassembly](disassembly.md) | Opening the device |
 | [SWD wiring](wiring.md) | Programming header connections |
 | [Serial connection](serial_connection.md) | UART accessory port |
