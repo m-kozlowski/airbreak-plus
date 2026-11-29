@@ -31,36 +31,19 @@ struct humidity_coeffs {
 extern int humidity_model_coefficients_get(void *unused, float *k0, float *k1,
                                            float *k2, float *k3, float *k4);
 
-/* Plate coupling. Not a user setting: it is too hard to choose without a
- * hygrometer, so it is fixed here and can be changed by a programmer.
+/* Plate coupling: the fraction of the plate's rise above ambient over which
+ * the air leaving the chamber is assumed to pick up moisture. It scales the
+ * plate bound, so it only matters while that bound is the smaller one, in the
+ * first minutes of warm-up. Lower values hold the tube colder for longer (more
+ * humid early air, more condensation risk); higher values release it sooner
+ * (drier early air). Not a user setting: choosing it needs a hygrometer.
  *
- * What it is: the fraction of the plate's rise above ambient over which the air
- * leaving the chamber is assumed to pick up moisture. It scales the plate bound
- * of the humidity estimate, so it only matters in the first minutes of warm-up,
- * while the plate bound is the smaller one. Lower values estimate less moisture,
- * so the tube is held colder for longer (more humid early air, more condensation
- * risk); higher values let the tube warm sooner (drier early air). Sensible
- * range 0.10-1.00.
- *
- * 0.27 was chosen from several values tried in tests as the one that seemed most
- * accurate; it has not been measured with a hygrometer. In tests with a full
- * chamber (room 25-28 degC, tube setting 29-30 degC) the plate bound stayed the
- * smaller one through warm-up; the power bound took over only briefly, if at
- * all. The tube reached its setting after about 16 minutes at 0.27 and 12 minutes
- * at 0.28 (plate already at 41 degC), and was still capped after 33 minutes at
- * 0.25. The tube temperature over the first 15
- * minutes shows the differences better than condensation does.
- *
- * To calibrate it from steady state: once the plate sits at its limit, the
- * power bound is the stock model's own prediction. Choose the coupling so the
- * plate bound reaches that value there:
- *   ah_sat(T) = ah_sat(ambient) + power bound      (solve for T)
- *   coupling  = (T - ambient) / (plate - ambient)
- * For a plate at 68 degC, ambient 32 degC and a power bound of 13.7 g/m3 this
- * gives about 0.18. It assumes the stock calibration is right in steady state.
- * In practice: step down by 0.05 on successive nights with the same tube
- * setting, target RH and water level until the tube condenses near the mask,
- * then keep the previous value.
+ * 0.27 seemed most accurate of the values tried with a full chamber (room
+ * 25-28 degC, tube setting 29-30 degC); it is not hygrometer-measured. The
+ * result is sensitive to it: the tube reached its setting after about 16
+ * minutes at 0.27, 12 at 0.28 and was still capped after 33 at 0.25. Change it
+ * in steps of 0.01-0.02, with the same tube setting, target RH and water level
+ * each night, and watch the tube temperature over the first 15 minutes.
  */
 #define HUMIDITY_PLATE_COUPLING 0.27f
 
@@ -97,7 +80,8 @@ static inline float humidity_outlet(const struct humidity_coeffs *c, float plate
         if (powered < added)
             added = powered;
     }
-    return room + (added > 0.0f ? added : 0.0f);
+    /* A NaN bound stays NaN, so the caller falls back to stock. */
+    return room + (added < 0.0f ? 0.0f : added);
 }
 
 /* Temperature in [lo, hi] where rh * ah_sat(T) equals ah. When there is none the
