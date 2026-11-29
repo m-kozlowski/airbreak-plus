@@ -2664,10 +2664,6 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         addr = self._write_payload_u16('humid_start', 'humid_start_min_tube_c',
                                        self.humid_start_min_tube)
         details.append('Min Tube: %d C at 0x%08X' % (self.humid_start_min_tube, addr))
-        coupling_addr = self._elf_symbol_addr(elf_path, 'humid_start_plate_coupling_pct')
-        runtime = self._load_payload_layout()[1]['humid_start']['runtime']
-        coupling = struct.unpack_from('<H', data, coupling_addr - runtime)[0]
-        details.append('Plate coupling: %.2f (fixed in the payload)' % (coupling / 100.0))
         return PatchOutcome.ok(None, *details)
 
     def patch_defaults(self):

@@ -5,10 +5,8 @@
  * dry. While the plate warms, cap the tube setpoint where the estimated moisture
  * the chamber adds (humidity_model.h) gives the target RH, and let the stock
  * model aim for WARMUP_REFERENCE so the plate heats at full power and the water
- * warms sooner. The cap is never
- * below the lowest tube setting (16 degC) or the Min Tube setting.
- *
- * The tube setpoint is the cap itself.
+ * warms sooner. The cap is never below the Min Tube setting (at least 16 degC,
+ * the lowest tube setting).
  *
  * The cap ends once it reaches HTS or the warm-up time limit expires. A plate
  * that rises only slowly is still heating the water, so the cap keeps
@@ -47,8 +45,6 @@ enum {
     STATE_MAGIC = 0x50555754,
 };
 
-/* The lowest tube temperature setting, degC. */
-#define MIN_TUBE_TEMP 16.0f
 /* The temperature the stock humidity model aims for while the tube is capped,
  * degC: the stock Manual reference for the highest humidity level with a
  * heated tube. Above every tube setting, so the model asks for full heater
@@ -99,37 +95,26 @@ extern int variable_get_by_id(int var_id);
 static float call_f(struct obj *o, int slot) { return ((getf_t)o->vptr[slot])(o); }
 static int call_i(struct obj *o, int slot) { return ((geti_t)o->vptr[slot])(o); }
 
-/* The plate coupling (HUMIDITY_PLATE_COUPLING in humidity_model.h) in percent,
- * only so the patcher can report the value it built with.
+/* Starts a warm-up check. A changed setpoint keeps capped, so a tube that was
+ * already held back still gets the hand-off if the new check ends at once.
  */
-const unsigned short humid_start_plate_coupling_pct __attribute__((used)) =
-    (unsigned short)(HUMIDITY_PLATE_COUPLING * 100.0f + 0.5f);
-
-/* Lowest the cap goes: the patch-time Min Tube (whole degC), never below
- * the lowest tube setting.
- */
-static float cap_floor(void)
-{
-    int lowest = (int)MIN_TUBE_TEMP;
-    int setting = humid_start_min_tube_c;
-    if (setting > lowest)
-        lowest = setting;
-    return (float)lowest;
-}
-
-static void restart(struct state *s)
+static void restart(struct state *s, int session)
 {
     s->done = 0;
-    s->capped = 0;
+    if (session)
+        s->capped = 0;
     s->minutes = 0;
     humidity_coeffs_read(&s->coeffs);
     millisecond_timer_init(s->sample, 0);
 }
 
-/* Ends warm-up. The sample timer is free from here on and times the hand-off. */
+/* Ends warm-up. The sample timer is free from here on and times the hand-off,
+ * which starts on this call if a cap was applied.
+ */
 static void finish(struct state *s)
 {
     s->done = 1;
+    s->capping = s->capped;
     millisecond_timer_init(s->sample, 0);
 }
 
@@ -178,9 +163,9 @@ float start(struct obj *inputs)
      * at most 1, so their sum is different for every pair.
      */
     float target_rh = call_f(inputs, INPUT_TARGET_RH);
-    if (fresh || set + target_rh != s->setpoints ||
-            millisecond_timer_expired(s->seen, IDLE_MS))
-        restart(s);
+    int session = fresh || millisecond_timer_expired(s->seen, IDLE_MS);
+    if (session || set + target_rh != s->setpoints)
+        restart(s, session);
     s->setpoints = set + target_rh;
     millisecond_timer_init(s->seen, 0);
     /* After a capped warm-up the reference stays at HTS until the tube has
@@ -214,16 +199,14 @@ float start(struct obj *inputs)
         finish(s);
         return set;
     }
-    /* The floor is the lowest tube setting or the Min Tube setting, not the
-     * ambient reading: the sensor sits in the warm case, and a floor above the
-     * tube would keep it heating. The tube heats to the floor at once and stays
-     * there until the estimated moisture allows more.
+    /* The floor is the Min Tube setting (16..30, checked by the patcher), not
+     * the ambient reading: the sensor sits in the warm case, and a floor above
+     * the tube would keep it heating. The tube heats to the floor at once and
+     * stays there until the estimated moisture allows more. A floor at or above
+     * the tube setting leaves nothing to search for, which ends warm-up below.
      */
-    /* A floor above the tube setting leaves nothing to search for: the result
-     * is then not below the setting, which ends warm-up below.
-     */
-    float lowest = cap_floor();
-    float limit = humidity_model_temperature(outlet, target_rh, lowest, set);
+    float limit = humidity_model_temperature(outlet, target_rh,
+                                             (float)humid_start_min_tube_c, set);
     if (limit + 0.01f >= set) {
         finish(s);
         return set;
