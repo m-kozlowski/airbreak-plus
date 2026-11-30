@@ -602,7 +602,7 @@ def spool_types_in_family(family: str) -> list[str]:
             if info["family"] == family]
 
 
-# Direct StartStream names embedded in the APPL image and validated on-device.
+# Direct StartStream selectors. Availability depends on the active DataItems.
 STREAM_DIRECT_GROUPS = [
     ("live waveform/control data IDs", [
         "PatientFlow",
@@ -638,6 +638,9 @@ STREAM_DIRECT_GROUPS = [
         "SnoreIndex-50hz",
         "SnoreTreatmentPressure-50hz",
         "RemainingRampTime-50hz",
+    ]),
+    ("iVAPS alveolar ventilation (requires active DataItems)", [
+        "AlveolarMinuteVentilation", "_AAV", "_A1M", "_AVM", "_AV9", "_AVA",
     ]),
     ("oximetry data IDs", [
         "HeartRate",

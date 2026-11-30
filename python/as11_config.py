@@ -1111,7 +1111,7 @@ def cmd_known(args: argparse.Namespace) -> int:
 
         for title, group_items in STREAM_GROUPS:
             hits = [item for item in group_items
-                    if not key or key in item.lower()]
+                    if key in title.lower() or key in item.lower()]
             if not hits:
                 continue
             print(f"{title}:")

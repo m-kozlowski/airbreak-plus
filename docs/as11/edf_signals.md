@@ -32,8 +32,8 @@ print the BRP, TCV, SA2, or PLD schema from any firmware dump.
 
 The numbered STR tables describe the 134-signal output installed by the same
 patch. Stock firmware carries a larger `SummaryRecord` inventory whose active
-rows and populated labels vary by product variant. Dormant inventory rows are
-not assigned an output signal number unless they are activated. The
+rows and populated labels vary by product variant. In the STR tables, `--` in
+`#` means no superset output position; `n/a` in `Signal` means no EDF label. The
 [variant provenance table](#str-variant-provenance) identifies which official
 15.8.4.0 variants supplied the active-row metadata used by the patch.
 
@@ -85,6 +85,9 @@ stock schema for that family; `.` means it is added by the superset patch.
 | 9 | Snore.2s | SnoreIndex | SNI | 30 | 0.5 Hz | x | x | x | x |
 | 10 | FlowLim.2s | FlowLimitation | FFL | 30 | 0.5 Hz | x | x | . | x |
 | 11 | Ti.2s | InspiratoryDuration | INT | 30 | 0.5 Hz | . | x | x | . |
+
+`TgtVent.2s` records the ASV target minute ventilation. These PLD schemas
+have no channel for iVAPS alveolar minute ventilation (`AAV`).
 
 ## SA2.edf -- SpO2/pulse (1 Hz, 60s records)
 
@@ -228,6 +231,33 @@ Examples:
 | 57 | S.AA.MaxPS | ASVAuto-MaxPressureSupport | XD3 |
 | 58 | S.AA.MinPS | ASVAuto-MinPressureSupport | XD4 |
 
+### iVAPS settings
+
+STR `Mode` code: `5`. In the stock 8.3.0 through 8.8.0 schemas covered here,
+STR and Summary spool export are disabled for these settings and the alveolar
+ventilation statistics below. The 8.0.1 titration schema omits both sets of rows.
+
+| # | Signal | name | short |
+|---|--------|------|-------|
+| -- | n/a | iVAPS-PatientHeight | PHT |
+| -- | n/a | iVAPS-StartPressure | IVS |
+| -- | n/a <sup>[map](#str-enum-export-maps)</sup> | iVAPS-AutoEPAPEnable | IEU |
+| -- | n/a | iVAPS-MaxExpiratoryPressure | IMX |
+| -- | n/a | iVAPS-MinExpiratoryPressure | IMN |
+| -- | n/a | iVAPS-TargetExpiratoryPressure | EPI |
+| -- | n/a | iVAPS-MaxPressureSupport | WPA |
+| -- | n/a | iVAPS-MinPressureSupport | WPM |
+| -- | n/a | iVAPS-TargetAlveolarVentilation | ITV |
+| -- | n/a | iVAPS-TargetRespiratoryRate | IBR |
+| -- | n/a | iVAPS-SetMaxInspiratoryTime | IVX |
+| -- | n/a | iVAPS-SetMinInspiratoryTime | IVN |
+| -- | n/a <sup>[map](#str-enum-export-maps)</sup> | iVAPS-RiseTimeEnable | IRC |
+| -- | n/a | iVAPS-RiseTime | IRT |
+| -- | n/a <sup>[map](#str-enum-export-maps)</sup> | iVAPS-FallTimeEnable | IRZ |
+| -- | n/a | iVAPS-FallTime | IRL |
+| -- | n/a <sup>[map](#str-enum-export-maps)</sup> | iVAPS-TriggerSensitivity | VTS |
+| -- | n/a <sup>[map](#str-enum-export-maps)</sup> | iVAPS-CycleSensitivity | VCS |
+
 ### Common comfort/settings [59-77]
 
 | # | Signal | name | short |
@@ -308,6 +338,14 @@ Examples:
 | 122 | Ti.50 | Summary-InspiratoryDuration-50 | ISM |
 | 123 | Ti.95 | Summary-InspiratoryDuration-95 | IS9 |
 | 124 | Ti.Max | Summary-InspiratoryDuration-100 | ISA |
+| -- | n/a | n/a | AVM |
+| -- | n/a | n/a | AV9 |
+| -- | n/a | n/a | AVA |
+
+`AVM`, `AV9`, and `AVA` are the daily median, 95th percentile, and maximum
+of the one-minute mean alveolar ventilation (`A1M`, L/min). The minute value
+corresponds to [periodic spool field 18](rpc_spools.md#therapyoneminuteperiodic-records);
+the three statistics correspond to [Summary spool field 42](rpc_spools.md#summary-records).
 
 ### Indices and CSR [125-132]
 
