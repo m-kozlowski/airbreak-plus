@@ -47,9 +47,10 @@ the target later.
   [Min Tube](#min-tube) setting. The tube heater stays off while the measured
   tube is above the cap.
 - While the tube is held back, the humidifier heats at full power, as it does
-  on the highest Manual humidity level, so the water warms sooner. The plate
-  still stops at its normal limit. After warm-up the humidifier works as stock
-  again.
+  on the highest Manual humidity level, so the water warms sooner. If the tube
+  falls more than 1 °C behind the cap, the humidifier goes back to normal power
+  so the tube heater gets enough power to catch up. The plate still stops at
+  its normal limit. After warm-up the humidifier works as stock again.
 - It applies only to Auto climate control with a heated tube, Tube
   Temperature set to a temperature (not Auto), and the humidifier active.
 - The tube can lag a little below the cap while the cap rises.

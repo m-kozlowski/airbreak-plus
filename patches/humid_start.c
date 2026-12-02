@@ -45,13 +45,21 @@ enum {
     STATE_MAGIC = 0x50555754,
 };
 
-/* The temperature the stock humidity model aims for while the tube is capped,
- * degC: the stock Manual reference for the highest humidity level with a
- * heated tube. Above every tube setting, so the model asks for full heater
- * power; the stock plate limit (about 63-68 degC) still applies. After warm-up
- * the model aims for HTS during the hand-off, then stock.
+/* The temperature the stock humidity model aims for while the tube is capped
+ * and keeping up with the cap, degC: the stock Manual reference for the
+ * highest humidity level with a heated tube. Above every tube setting, so the
+ * model asks for full heater power; the stock plate limit (about 63-68 degC)
+ * still applies. After warm-up the model aims for HTS during the hand-off, then
+ * stock.
  */
 #define WARMUP_REFERENCE 37.0f
+/* How far the measured tube may fall below the cap before the boost stops,
+ * degC. The plate and tube heaters share one power budget (about 97%), so a
+ * plate at full power can leave the tube too little to follow the rising cap.
+ * While the tube is further behind, the model aims for HTS instead, so the
+ * plate asks for less and the tube gets the power to catch up.
+ */
+#define BOOST_LAG 1.0f
 /* How close the measured tube must get to HTS before the stock reference
  * temperature takes over again, degC.
  */
@@ -163,6 +171,7 @@ float start(struct obj *inputs)
      * at most 1, so their sum is different for every pair.
      */
     float target_rh = call_f(inputs, INPUT_TARGET_RH);
+    int tube = variable_get_by_id(VAR_ID_HTT);
     int session = fresh || millisecond_timer_expired(s->seen, IDLE_MS);
     if (session || set + target_rh != s->setpoints)
         restart(s, session);
@@ -172,7 +181,7 @@ float start(struct obj *inputs)
      * caught up. A warm-up that never capped leaves the reference stock.
      */
     s->capping = s->done && s->capped &&
-                 variable_get_by_id(VAR_ID_HTT) < set * 10.0f - 10.0f * HANDOFF_MARGIN &&
+                 tube < set * 10.0f - 10.0f * HANDOFF_MARGIN &&
                  !millisecond_timer_expired(s->sample, HANDOFF_MS);
     if (s->done || !call_i(inputs, INPUT_HUMIDIFIER_ACTIVE) ||
             !auto_with_tube(inputs))
@@ -211,7 +220,10 @@ float start(struct obj *inputs)
         finish(s);
         return set;
     }
-    s->capping = 1;
+    /* 2 boosts the plate; 1 (also the hand-off) aims for HTS, here because
+     * the tube lags the cap and needs the power to catch up.
+     */
+    s->capping = 2 - (tube < limit * 10.0f - 10.0f * BOOST_LAG);
     s->capped = 1;
     return limit;
 }
@@ -222,6 +234,6 @@ float humid_start_reference(struct obj *sensors)
     struct obj *inputs = (struct obj *)((u8 *)sensors + SENSORS_TO_INPUTS);
     struct state *s = state_of(inputs, 0);
     if (s && s->capping && auto_with_tube(inputs))
-        return s->done ? climate_tube_setpoint_get(inputs) : WARMUP_REFERENCE;
+        return s->capping == 2 ? WARMUP_REFERENCE : climate_tube_setpoint_get(inputs);
     return climate_reference_temperature_get(sensors);
 }
