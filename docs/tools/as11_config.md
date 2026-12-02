@@ -2,7 +2,7 @@
 
 ## Name
 
-`as11_config.py` - configure Air11 devices and access RPC, streams, events, and spools.
+`as11_config.py` - configure Air11 and AirMini devices and access live and recorded data over JSON-RPC.
 
 ## Contents
 
@@ -22,6 +22,7 @@
   - [session](#session)
   - [passthrough modem](#passthrough-modem)
   - [stream / subscribe](#stream--subscribe)
+  - [logged-data](#logged-data)
   - [spool](#spool)
   - [known](#known)
   - [devices](#devices)
@@ -44,9 +45,10 @@ as11_config.py spool [TYPE] --input FILE [OPTIONS]
 ## Description
 
 Reads and writes settings, calls JSON-RPC methods, streams measurements, and
-subscribes to events and value changes. Downloads and decodes historical spools
-(waveforms, profile snapshots, diagnostic errors), manages BLE pairing,
-aliases, and OTA keys, and looks up variables, groups, and selectors offline.
+subscribes to events and value changes. Downloads and decodes Air11 spools
+(waveforms, profile snapshots, diagnostic errors) and retrieves AirMini logged
+data. Manages Bluetooth pairing and device aliases, stores Air11 OTA keys,
+and looks up Air11 variables, groups, and selectors offline.
 
 ## Arguments
 
@@ -58,7 +60,7 @@ mapping setting names to values.
 
 ### Time input
 
-`settime TIME` and `spool --from-dt TIME` accept:
+`settime TIME`, `spool --from-dt TIME`, and `logged-data --from-time TIME` accept:
 
 | Form | Interpretation |
 |------|----------------|
@@ -96,7 +98,8 @@ the first pair. `devices scan --timeout` instead controls scan duration.
 
 | Target | Transport |
 |--------|-----------|
-| `ble:MAC`, `ble:UUID`, `ble:ALIAS` | BLE; stored pairing or [devices pair](#devices) |
+| `ble:MAC`, `ble:UUID`, `ble:ALIAS` | Air11 BLE |
+| `mini-spp:MAC`, `mini-spp:ALIAS` | AirMini Bluetooth Classic (RFCOMM, channel 5) |
 | `can:TARGET` | CAN adapter or SocketCAN interface |
 | `tcp:HOST[:PORT]` | AirCANnect TCP bridge; default port `39011` |
 
@@ -122,7 +125,7 @@ leading `_`), or one of the three-character CONF groups.
 | `-g`, `--group NAME` | Expand a named group; repeatable |
 | `--list-groups` | List group sizes offline |
 
-CONF groups `BGL`, `DDO`, `DID`, `HST`, `MCA`, `MCF`, `TLP`, and `PDL` may be
+Air11 CONF groups `BGL`, `DDO`, `DID`, `HST`, `MCA`, `MCF`, `TLP`, and `PDL` may be
 passed directly; other named groups require `--group`. Use `known groups
 <group>` to list members. See [CONF g[6] and g[7]](../as11/conf_block_format.md#g6----external-nor-settingsgroup-schemas).
 
@@ -259,7 +262,7 @@ notifications. With no selector, `subscribe` sends an empty `dataIds` list.
 | Option | Command | Meaning / default |
 |--------|---------|-------------------|
 | `--data-ids ID,...` | `stream` | Explicit data IDs |
-| `--edf ALIAS,...` | `stream` | Expand EDF aliases; may combine with `--data-ids` |
+| `--edf ALIAS,...` | `stream` | Expand Air11 EDF aliases; may combine with `--data-ids` |
 | `--sample-ms MS` | `stream` | `10` with no selectors, fastest selected alias period for `--edf` alone, otherwise `200` |
 | `--report-ms MS` | `stream` | Default `5 * sampleIntervalMs` |
 | `--events LABEL,...`, `--event LABEL,...` | `subscribe` | Resolve payload labels to event selectors |
@@ -274,6 +277,30 @@ to five sample intervals, and one stream carries at most 30 data IDs. See the
 ```sh
 as11_config.py -d can:can0 stream --edf BRP,PLD --sample-ms 40
 as11_config.py -d ble:as11 subscribe UsageEvents-TherapyStatusEvents --duration 60
+```
+
+### logged-data
+
+```text
+logged-data DATA_ID [DATA_ID ...] [--from-time TIME] [--notification-timeout SECONDS]
+```
+
+Download AirMini history with `GetLoggedData`. Pass one or more exact
+logged-data IDs, separated by spaces. For periodic signals,
+[`airmini_descriptors.py collections`](airmini_descriptors.md#collections)
+lists the `data_id` strings for a firmware image.
+
+| Option | Meaning | Default |
+|--------|---------|---------|
+| `--from-time TIME` | Earliest record time for all requested IDs; see [Time input](#time-input) | `2008-01-01T00:00:00.001Z` |
+| `--notification-timeout SECONDS` | Time to collect notifications after the RPC response | `60` |
+
+The stderr summary lists accepted IDs (`valid=`) and completed IDs (`complete=`).
+Exit status `0` means all accepted IDs finished, even if the device rejected
+other IDs. A timeout returns `1` and leaves any data already written to stdout.
+
+```sh
+as11_config.py -d mini-spp:travel logged-data UsageEvents-TherapyStatusEvent --from-time=-1d > usage.ndjson
 ```
 
 ### spool
@@ -327,7 +354,7 @@ as11_config.py -d ble:as11 spool DiagnosticExceptionEvents-AppErrors --details
 known [REGISTRY [PATTERN]] [--selector TEXT]
 ```
 
-Offline listing of the known registries.
+Offline listing of the Air11 registries.
 `REGISTRY` selects `vars`, `groups`, `subtrees`, `streams`, `edf`, `events`, or
 `spools`; the default lists registries. `PATTERN` filters the chosen registry,
 selects a group, or selects EDF aliases for `streams`. `--selector TEXT`
@@ -354,18 +381,17 @@ devices unalias NAME
 devices ota-key TARGET [KEY | --key HEX64 | --key-file FILE | --clear]
 ```
 
-BLE device management.
-`TARGET` is a BLE address, UUID, or stored alias. `KEY` and `HEX64` accept 64
-hexadecimal digits; `FILE` contains 32 raw bytes or hex text.
+Manage Bluetooth devices. See [Connection](#connection) for Bluetooth target formats.
+`KEY` and `HEX64` accept 64 hexadecimal digits; `FILE` contains 32 raw bytes or hex text.
 
 | Command | Operation |
 |---------|-----------|
-| `scan` | List BLE advertisements; `--timeout` defaults to 10 s; `--all` removes filters |
-| `list` | List stored devices; default subcommand |
+| `scan` | List matching BLE advertisements. The default timeout is 10 s. Use `--all` to remove filters. |
+| `list` | List stored devices by address, family (`as11` or `mini`), and alias; default subcommand |
 | `pair` | Pair with a device; prompts when the passkey is omitted |
 | `alias` | Assign an alias |
 | `unalias` | Remove an alias |
-| `ota-key` | Store a key, remove it with `--clear`, or report its status by default |
+| `ota-key` | Store an Air11 OTA key, remove it with `--clear`, or report its status by default |
 
 ```sh
 as11_config.py devices pair AA:BB:CC:DD:EE:FF
@@ -374,8 +400,8 @@ as11_config.py devices ota-key bedroom --key-file ota-key.hex
 
 ## Output
 
-`get`, `set`, `rpc`, `gettime`, and `settime` print JSON responses. `stream` and
-`subscribe` print one notification per line (NDJSON); setup responses and
+`get`, `set`, `rpc`, `gettime`, and `settime` print JSON responses. `stream`,
+`subscribe`, and `logged-data` print one notification per line (NDJSON); setup responses and
 transfer diagnostics go to stderr. `known` and `devices` print text tables.
 Spool formats are listed under [spool](#spool).
 

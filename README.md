@@ -111,6 +111,7 @@ Windows users can prepare the common build environment with the
 
 | Document | Content |
 |----------|---------|
+| [as11_config](docs/tools/as11_config.md) | Bluetooth pairing, RPC, and logged-data downloads |
 | [airmini_descriptors](docs/tools/airmini_descriptors.md) | CONF inspection and scalar descriptor editing for firmware 4.0.3.50927 |
 | [CONF block format](docs/airmini/conf_block_format.md) | All 17 roots, record layouts and APPL consumers |
 
