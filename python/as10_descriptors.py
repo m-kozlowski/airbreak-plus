@@ -1523,7 +1523,10 @@ class SignalChannel:
       +0x08: u32 var_id_array_ptr
       +0x0C: u32 output_array_ptr
     """
-    def __init__(self, flash, gidx, addr, names=None, forced_header_size=None):
+    # CDX maps live-stream selectors to scheduler periods, not EDF record durations.
+    LIVE_PERIOD_MS = {1: 10, 2: 20, 3: 40, 4: 100, 5: 200, 6: 1000, 10: 60000}
+
+    def __init__(self, flash, gidx, addr, names=None, forced_header_size=None, g4_id_base=None):
         self.gidx = gidx
         self.addr = addr
         self.name = "?"
@@ -1531,6 +1534,11 @@ class SignalChannel:
         self.var_ids = []       # [(vid, uart_name)]
         self.field_names = []   # per-field signal names (e.g. "Flow.40ms")
         self.samples_per_rec = []  # per-field samples per EDF data record
+        self.timer_selector = None
+        self.base_period_ms = None
+        self.frame_period_ms = None
+        self.divisors = []
+        self.trigger = ''
         self.calculations = []  # g[13] per-field calculation records
         self.param = None
         self.format = None      # 'extended', 'compact', or 'oxh'
@@ -1595,6 +1603,21 @@ class SignalChannel:
                 if vid is not None:
                     self.var_ids.append((vid, names.name(vid) if names else None))
 
+        if gidx in (26, 27):
+            self.timer_selector = flash.u8(addr + (0x10 if gidx == 26 else 0x0E))
+            self.base_period_ms = self.LIVE_PERIOD_MS.get(self.timer_selector)
+        if gidx == 26:
+            ptr = flash.u32(addr + 0x0C)
+            if ptr and flash.is_flash_ptr(ptr):
+                self.divisors = [flash.u16(ptr + 2 * i) for i in range(self.count)]
+                if self.base_period_ms and all(self.divisors):
+                    self.frame_period_ms = self.base_period_ms * max(self.divisors)
+        elif gidx == 27:
+            idx = flash.s16(addr + 0x0C)
+            self.trigger = f'g[4][{idx}]'
+            if names and g4_id_base is not None and idx is not None and idx >= 0:
+                self.trigger = names.name(g4_id_base + idx) or self.trigger
+
         if gidx == 13:
             self.header_size = 0x24
             calc_ptr = flash.u32(addr + 0x20)
@@ -1630,7 +1653,18 @@ class SignalChannel:
         return '  '.join(parts)
 
     def dump(self, db=None):
-        lines = [f"  {self.name} ({self.count} fields) @ 0x{self.addr:08X}:"]
+        timing = ''
+        if self.timer_selector is not None:
+            timing = f"  selector={self.timer_selector}"
+            if self.gidx == 27:
+                timing += f"  on change of {self.trigger}"
+                if self.base_period_ms:
+                    timing += f" (checked every {self.base_period_ms} ms)"
+            elif self.frame_period_ms:
+                timing += f"  frame={self.frame_period_ms} ms ({1000 / self.frame_period_ms:g} Hz)"
+                if self.frame_period_ms != self.base_period_ms:
+                    timing += f"  base={self.base_period_ms} ms"
+        lines = [f"  {self.name} ({self.count} fields) @ 0x{self.addr:08X}{timing}:"]
         for i, (vid, uart) in enumerate(self.var_ids):
             u = f":{uart}" if uart else ""
             fn = f"  \"{self.field_names[i]}\"" if i < len(self.field_names) and self.field_names[i] else ""
@@ -1640,6 +1674,8 @@ class SignalChannel:
                 # Periodic EDF channels use 60-second records; STR does not.
                 rate = n / 60.0 if self.gidx == 11 and n > 1 else 0
                 spr = f"  [{n} samp" + (f", {rate:.1f} Hz" if rate > 0 else "") + "]"
+            elif i < len(self.divisors) and self.divisors[i] != 1:
+                spr = f"  [divisor={self.divisors[i]}]"
             lines.append(f"    0x{vid:04X}{u}{fn}{spr}{_signal_value_info(db, vid)}")
             if i < len(self.calculations):
                 lines.append(f"      {self.calculation_text(self.calculations[i])}")
@@ -2114,7 +2150,7 @@ class DB:
         for i in range(count):
             ch = SignalChannel(
                 flash, gidx, addr + i * stride, self.names,
-                forced_header_size=stride)
+                forced_header_size=stride, g4_id_base=self.id_bases.get(4))
             if not ch.var_ids:
                 break
             self.channels[ch.name] = ch
@@ -3556,13 +3592,18 @@ def dump_tsv(db, tables_to_dump, outfile=None):
 
     if db.channels:
         out.write(f"# Signal channels ({len(db.channels)} channels)\n")
-        out.write("channel\tfield_idx\tvar_id\tuart_name\tfield_name\tsamples_per_rec\n")
+        out.write("channel\tfield_idx\tvar_id\tuart_name\tfield_name\tsamples_per_rec\t"
+                  "timer_selector\tbase_period_ms\tdivisor\tframe_period_ms\ttrigger\n")
         for ch_name in sorted(db.channels):
             ch = db.channels[ch_name]
             for i, (vid, uart) in enumerate(ch.var_ids):
                 fn = ch.field_names[i] if i < len(ch.field_names) and ch.field_names[i] else ''
                 spr = ch.samples_per_rec[i] if i < len(ch.samples_per_rec) else ''
-                out.write(f"{ch_name}\t{i}\t0x{vid:04X}\t{uart or ''}\t{fn}\t{spr}\n")
+                divisor = ch.divisors[i] if i < len(ch.divisors) else ''
+                selector = ch.timer_selector if ch.timer_selector is not None else ''
+                out.write(f"{ch_name}\t{i}\t0x{vid:04X}\t{uart or ''}\t{fn}\t{spr}\t"
+                          f"{selector}\t{ch.base_period_ms or ''}\t{divisor}\t"
+                          f"{ch.frame_period_ms or ''}\t{ch.trigger}\n")
         out.write("\n")
 
         for ch in db.channels.values():

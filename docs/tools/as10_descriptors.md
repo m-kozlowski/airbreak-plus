@@ -189,6 +189,8 @@ channels [NAME]
 List decoded signal channels. `NAME` selects one channel, such as `BRP` or `STR`.
 
 Channel output maps EDF/live-stream fields to firmware signal descriptors.
+Periodic UART streams show their nominal frame interval and rate. Event streams
+show which variable triggers a frame and how often the firmware checks it.
 
 ```sh
 as10_descriptors.py firmware.bin channels
