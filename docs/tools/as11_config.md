@@ -289,6 +289,8 @@ Download AirMini history with `GetLoggedData`. Pass one or more exact
 logged-data IDs, separated by spaces. For periodic signals,
 [`airmini_descriptors.py collections`](airmini_descriptors.md#collections)
 lists the `data_id` strings for a firmware image.
+For event families, run [`airmini_descriptors.py firmware.bin events`](airmini_descriptors.md#events--event-payload-types)
+and use the `name` field as `DATA_ID`, for example `UsageEvents-TherapyStatusEvent`.
 
 | Option | Meaning | Default |
 |--------|---------|---------|
@@ -459,6 +461,7 @@ as11_config.py spool DiagnosticExceptionEvents-AppErrors --input app-errors.bin 
 
 ## See Also
 
-[RPC protocol](../as11/rpc_protocol.md), [RPC streams](../as11/rpc_streams.md),
+[AirMini RPC protocol](../airmini/rpc_protocol.md),
+[Air11 RPC protocol](../as11/rpc_protocol.md), [RPC streams](../as11/rpc_streams.md),
 [RPC events](../as11/rpc_events.md), [RPC spools](../as11/rpc_spools.md),
 [as11_flash](as11_flash.md), [as11_descriptors](as11_descriptors.md).

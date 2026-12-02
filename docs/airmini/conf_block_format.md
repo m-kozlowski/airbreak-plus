@@ -198,7 +198,7 @@ g[8] and g[9]. Names below are the short flag labels used by the CLI.
 | 7 | `0x0080` | `RAW` | Raw numeric handling |
 | 8 | `0x0100` | `MON` | Change monitoring |
 | 9 | `0x0200` | `RPC` | RPC exposure |
-| 10 | `0x0400` | `RPW` | RPC write capability |
+| 10 | `0x0400` | `RPW` | RPC write protection |
 
 CONF stores the initial mask. Startup clears `0x0040`; the update path tests
 active/value state and invokes callbacks. Bit 11 semantics are unknown.
