@@ -1,0 +1,139 @@
+# Humid Start
+
+At the start of therapy, the heated tube normally reaches its temperature
+within minutes, while the humidifier plate takes much longer to heat the water.
+Until then the air is warm but dry. This optional patch (SX567 only) holds
+the tube back while the humidifier warms up.
+
+## Enabling
+
+Build with `--patch-humid-start y`, or tick Humid Start in AirBreaker. It is off
+by default and requires font repacking (on by default). Humid Start has no menu
+setting: the patch is the switch. To turn it off, build and flash without it.
+
+- It only acts while a humidifier is attached, climate control is Auto with a
+  heated tube, and Tube Temperature is set to a temperature, not to Auto. In
+  any other case, including Tube Temperature on Auto, the tube behaves as stock.
+- [Min Tube](#min-tube) is chosen when patching. The
+  [plate coupling](#plate-coupling) is fixed at 0.27.
+- Humid Start does not use the fonts: the requirement is only for free space
+  in the firmware, which font repacking provides.
+
+## How it works
+
+During warm-up, the tube setpoint is capped at the temperature where the
+estimated humidity gives the target RH (85%, or the
+[Target Humidity](general.md#target-humidity) setting). While the water is cold the
+estimated moisture is small, so the cap is low and the tube heater stays off.
+As the plate warms, the estimate rises, the cap follows it up, and the tube
+warms with it, so the air stays close to the target humidity instead of
+starting warm and dry. The estimate is not a measurement, so the air can still
+be somewhat drier than the target in the first minutes.
+
+<p align="center">
+  <img src="../../images/humid-start-comparison.svg" alt="Relative humidity and tube temperature over the first minutes of therapy, with stock firmware and with Humid Start" width="720">
+</p>
+
+The charts are a sketch of the idea, not measurements, for an 18 °C room
+with a 30 °C tube setting and an 85% target. With stock firmware the tube reaches its setting
+within a few minutes, while the air is still drier than the target. With Humid
+Start the tube stays near room temperature until the water can support the
+target, then follows the water up, so the RH reaches the target sooner and stays
+there. The third chart adds [Min Tube](#min-tube) at 23 °C: the tube heats to
+23 °C at once and waits there, so the first air is warmer, but the RH reaches
+the target later.
+
+- The cap is never lower than 16 °C, the lowest tube setting, or the
+  [Min Tube](#min-tube) setting. The tube heater stays off while the measured
+  tube is above the cap.
+- While the tube is held back, the humidifier heats at full power, as it does
+  on the highest Manual humidity level, so the water warms sooner. If the tube
+  falls more than 1 °C behind the cap, the humidifier goes back to normal power
+  so the tube heater gets enough power to catch up. The stock controller still
+  limits plate power as its temperature rises.
+- It applies only to Auto climate control with a heated tube, Tube
+  Temperature set to a temperature (not Auto), and the humidifier active.
+- The tube can lag a little below the cap while the cap rises.
+
+## When warm-up ends
+
+Warm-up ends when the first of these happens:
+
+- the cap reaches the tube temperature setting;
+- 60 minutes have passed.
+
+The tube is then released to its setting. If the tube was held back, the
+humidity model keeps aiming for that setting until the measured tube is within
+1 °C of it (at most 5 minutes). Without this, the model would switch to the
+lower measured tube temperature at that moment, ask for less moisture, and the
+plate would cool by several degrees before recovering. If the tube was never
+held back, the humidity model behaves as stock.
+
+## When warm-up restarts
+
+Humid Start has no signal for the start of therapy. It sees only that the tube
+controller keeps asking for the tube setpoint while therapy runs. Warm-up
+restarts when:
+
+- the controller has not asked for a minute, which marks a new session, for
+  example the next night. How long the controller stays silent during a short
+  pause, such as with the mask off, has not been measured, so such a pause may
+  or may not be long enough to restart it;
+- you change the tube temperature or the target humidity during therapy.
+
+Each restart checks again whether the tube needs holding back. Warm-up ends
+at once if the water already supports your full tube setting, for example after
+a stock Warm-up. The tube then heats to its setting at stock speed (about 2 °C
+per minute), so the air can be humid while the tube is still cool, which can
+cause a little condensation, as with stock. If the water supports less than the
+tube setting, the tube is held at the cap until the water warms.
+
+## How the moisture is estimated
+
+The device has no humidity sensor in the air path, so Humid Start estimates how
+much moisture the humidifier adds. While the water warms, the estimate follows
+the plate temperature. Once the water is warm, it follows the heater power, the
+same way the stock humidifier decides how hard to heat. Each device uses its own
+humidifier calibration.
+
+The estimate has not been checked against a hygrometer, so treat the target
+humidity as an aim, not a guarantee. The details are in
+`patches/humidity_model.h`.
+
+## Plate coupling
+
+The coupling is a fixed value, not a setting. It says how quickly the
+estimated moisture rises as the plate warms. It only matters in the first
+minutes, while the water is still warming; once the water is warm, the estimate
+follows the heater power instead.
+
+The value is **0.27**. Several values were tried in tests, and 0.27 seemed the
+most accurate, but it has not been measured with a hygrometer. Small changes
+matter a lot: in tests the tube reached its setting after about 16 minutes at
+0.27, but was still held back after 33 minutes at 0.25.
+
+- **Lower values** estimate less moisture while the plate warms, so the cap is
+  lower, the tube is held colder for longer, and the air in the first minutes is
+  more humid. There is more risk of condensation in the tube.
+- **Higher values** estimate more moisture, so the tube warms sooner. The early
+  air is warmer and drier, and condensation is less likely.
+
+## Min Tube
+
+In a cold room the tube would otherwise stay near 16 °C at the start, and the air
+is cold until the water can support the target RH. Min Tube sets the lowest
+temperature the cap can have. The tube heats to it as soon as possible and stays
+there until the estimated moisture allows more, then the cap follows the water up
+as usual. For example, with Min Tube at 23 °C, the first air is at least 23 °C
+even if the water is still cold.
+
+- Min Tube is not a menu setting. It is fixed when the firmware is patched:
+  `--humid-start-min-tube DEGC`, or the Min Tube field under Humid Start in
+  AirBreaker. The default is **16 °C**, which is the lowest tube setting and
+  the same as no extra minimum. The range is 16-30 °C, in steps of 1 °C.
+- A higher minimum makes the first minutes warmer and drier, because the tube
+  is hotter than the water can support. The RH at the mask stays below the
+  target until the water catches up. Choose the lowest value that is comfortable.
+- A minimum at or above the tube temperature setting ends Humid Start at once,
+  so the tube behaves as stock.
+- The value is whole °C. It is not converted when the device shows °F.
