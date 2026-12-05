@@ -28,8 +28,8 @@ struct obj {
 
 enum {
     INPUT_SLOTS = 18,
-    INPUT_TUBE_PRESENT = 0x1c / 4,
     INPUT_HUMIDIFIER_ACTIVE = 0x20 / 4,
+    INPUT_TUBE_HEAT_ENABLED = 0x24 / 4,
     INPUT_CLIMATE_MODE = 0x34 / 4,
     INPUT_TARGET_RH = 0x44 / 4,
     SENSOR_PLATE = 0x0c / 4,
@@ -143,12 +143,10 @@ static struct state *state_of(struct obj *inputs, int create)
     return s;
 }
 
-/* Matches the stock reference-temperature branch that returns the measured
- * tube temperature: a heated tube in Auto climate control.
- */
-static int auto_with_tube(struct obj *inputs)
+/* The climate selector alone does not distinguish Tube Temp Off. */
+static int auto_with_tube_heat(struct obj *inputs)
 {
-    return call_i(inputs, INPUT_TUBE_PRESENT) &&
+    return call_i(inputs, INPUT_TUBE_HEAT_ENABLED) &&
            call_i(inputs, INPUT_CLIMATE_MODE) == CLIMATE_MODE_AUTO;
 }
 
@@ -184,7 +182,7 @@ float start(struct obj *inputs)
                  tube < set * 10.0f - 10.0f * HANDOFF_MARGIN &&
                  !millisecond_timer_expired(s->sample, HANDOFF_MS);
     if (s->done || !call_i(inputs, INPUT_HUMIDIFIER_ACTIVE) ||
-            !auto_with_tube(inputs))
+            !auto_with_tube_heat(inputs))
         return set;
 
     float ambient = call_f(sensors, SENSOR_AMBIENT_T);
@@ -233,7 +231,7 @@ float humid_start_reference(struct obj *sensors)
 {
     struct obj *inputs = (struct obj *)((u8 *)sensors + SENSORS_TO_INPUTS);
     struct state *s = state_of(inputs, 0);
-    if (s && s->capping && auto_with_tube(inputs))
+    if (s && s->capping && auto_with_tube_heat(inputs))
         return s->capping == 2 ? WARMUP_REFERENCE : climate_tube_setpoint_get(inputs);
     return climate_reference_temperature_get(sensors);
 }
