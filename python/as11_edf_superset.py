@@ -1,21 +1,13 @@
 #!/usr/bin/env python3
-"""S11 EDF superset patch helpers.
-
-This module is intentionally separate from patch-airsense-s11.py. The main
-patcher owns firmware loading, option handling, and CRC refresh; this helper
-owns the EDF-specific CONF edits.
-"""
+"""S11 EDF superset patch helpers."""
 
 from __future__ import annotations
 
 import argparse
-import importlib.util
-import os
 import struct
-import sys
-from pathlib import Path
 
 from lib.as11_conf_discovery import discover_edf_schema_layout
+from lib.as11_firmware import S11Firmware
 
 
 STREAM_HEADER_SIZE = 16
@@ -793,17 +785,6 @@ def patch_edf_superset(asf):
     return S11EdfSupersetPatcher(asf).patch()
 
 
-def load_patch_module():
-    here = Path(__file__).resolve().parent
-    path = here / "patch-airsense-s11.py"
-    spec = importlib.util.spec_from_file_location("patch_airsense_s11", path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError("cannot load %s" % path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def build_arg_parser():
     parser = argparse.ArgumentParser(description="Patch S11 EDF superset metadata.")
     parser.add_argument("infile", help="Input full S11 firmware image")
@@ -814,9 +795,8 @@ def build_arg_parser():
 
 def main(argv=None):
     args = build_arg_parser().parse_args(argv)
-    patch_module = load_patch_module()
     with open(args.infile, "rb") as f:
-        asf = patch_module.S11Firmware(f)
+        asf = S11Firmware(f)
     patch_edf_superset(asf)
     asf.fix_crcs()
     asf.write_output(args.outfile, args.overwrite)
@@ -824,7 +804,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    if script_dir not in sys.path:
-        sys.path.insert(0, script_dir)
     raise SystemExit(main())
