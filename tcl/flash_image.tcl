@@ -59,6 +59,10 @@ proc verify_bank_part {source bank offset length} {
 # Compare flash memory from the start of the first flash bank with an image
 # file, or with its first length bytes. The image may span banks.
 proc verify {path {length ""}} {
+	verify_from_bank_start $path $length
+}
+
+proc verify_from_bank_start {path length} {
 	set source [find $path]
 	set size [file size $source]
 	if {$size == 0} {
