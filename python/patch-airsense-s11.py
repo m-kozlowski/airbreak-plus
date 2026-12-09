@@ -348,6 +348,12 @@ class S11Firmware(object):
 
     def __init__(self, fileobj):
         self.fw = bytearray(fileobj.read())
+        self.input_offset = 0
+        if len(self.fw) == self.CONF_SIZE + self.APPL_SIZE:
+            # Keep all internal offsets relative to the flash base.
+            self.input_offset = self.CONF_OFF
+            self.fw[:0] = bytes(self.CONF_OFF)
+        self.has_fgbl = self.fw[:8] != bytes(8)
         self.crcfunc = crc16_ccitt_false
         self._rpc_json_index = None
         self._conf_free = None
@@ -359,10 +365,10 @@ class S11Firmware(object):
 
     def validate(self):
         if len(self.fw) < self.APPL_OFF + self.APPL_SIZE:
-            raise IOError("Input is too small for an S11 full firmware image")
+            raise IOError("Expected a full S11 firmware image or a 1920 KiB APCX image")
 
         self.data_version = self.u32(self.CONF_OFF)
-        self.bid = self.read_str(self.BID_OFFSET, 16)
+        self.bid = self.read_str(self.BID_OFFSET, 16) if self.has_fgbl else ""
         self.platform = self.read_str(self.CONF_OFF + 0x18, 16)
         self.model = self.read_str(self.CONF_OFF + 0x28, 16)
         self.codename = self.read_str(self.CONF_OFF + 0x38, 16)
@@ -372,7 +378,7 @@ class S11Firmware(object):
             raise IOError("Not an AS11 firmware (platform='%s')" % self.platform)
 
         print("Firmware Info:")
-        print("  Bootloader       " + self.bid)
+        print("  Bootloader       " + (self.bid if self.has_fgbl else "unavailable"))
         print("  Application      " + self.appl_ver)
         print("  Platform         %s / %s / %s" % (self.platform, self.model, self.codename))
 
@@ -389,11 +395,10 @@ class S11Firmware(object):
                              ", ".join(bad_crcs))
 
     def blocks(self):
-        return (
-            ("FGBL", self.FGBL_OFF, self.FGBL_SIZE),
-            ("CONF", self.CONF_OFF, self.CONF_SIZE),
-            ("APPL", self.APPL_OFF, self.APPL_SIZE),
-        )
+        if self.has_fgbl:
+            yield "FGBL", self.FGBL_OFF, self.FGBL_SIZE
+        yield "CONF", self.CONF_OFF, self.CONF_SIZE
+        yield "APPL", self.APPL_OFF, self.APPL_SIZE
 
     def find_app_version(self):
         last = None
@@ -464,6 +469,10 @@ class S11Firmware(object):
             return None
         return raw.decode("ascii")
 
+    @property
+    def search_start(self):
+        return self.FGBL_OFF if self.has_fgbl else self.CONF_OFF
+
     def find_bytes(self, dataseq, start=0, unique=True):
         if isinstance(dataseq, str):
             dataseq = bytes.fromhex(dataseq)
@@ -479,7 +488,7 @@ class S11Firmware(object):
                     return off
             return -1
 
-        i1 = find_from(start)
+        i1 = find_from(max(start, self.search_start))
         if i1 < 0:
             raise ValueError("Passed sequence not found")
         if not unique:
@@ -959,7 +968,7 @@ class S11Firmware(object):
         if os.path.exists(filename) and not overwrite:
             raise IOError("File " + filename + " exists already.")
         with open(filename, "wb") as f:
-            f.write(bytes(self.fw))
+            f.write(memoryview(self.fw)[self.input_offset:])
 
 
 class S11FirmwarePatches(CompiledPayloadMixin):
@@ -1075,6 +1084,8 @@ class S11FirmwarePatches(CompiledPayloadMixin):
 
     def patch_fgbl_service(self):
         """Add bootloader support for firmware dump and restore over CAN."""
+        if not self.asf.has_fgbl:
+            return PatchOutcome.skip("FGBL unavailable in input image")
         version = self._payload_version_key("FGBL")
         version_data = AS11_FGBL_PATCH_VERSIONS.get(version)
         if version_data is None:
@@ -3182,7 +3193,7 @@ PATCH_OPTIONS = patch_options.load("air11")
 
 def build_arg_parser():
     parser = argparse.ArgumentParser(description="Patch AirSense/AirCurve 11 firmware.", allow_abbrev=False)
-    parser.add_argument("INFILE", help="Input original binary file")
+    parser.add_argument("INFILE", help="Full 2 MiB firmware dump or raw 1920 KiB APCX (CONF+APPL)")
     parser.add_argument("OUTFILE", help="Output patched file")
     parser.add_argument("OPERATION", choices=["INFO", "PATCH"], help="Operation to perform")
     PATCH_OPTIONS.add_arguments(parser)

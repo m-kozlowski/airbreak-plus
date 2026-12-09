@@ -458,7 +458,7 @@ class S11EdfSupersetPatcher:
         if text == "":
             return None
         needle = text.encode("ascii") + b"\x00"
-        pos = bytes(self.asf.fw).find(needle)
+        pos = self.asf.fw.find(needle, self.asf.search_start)
         if pos < 0:
             return None
         return self.asf.off_to_addr(pos)
