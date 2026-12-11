@@ -25,7 +25,19 @@ VARIANT_SUFFIXES = {
     8: 'VPAPSAmericas', 9: 'VPAPSGermany', 10: 'VPAPST',
     11: 'VPAPSTAmericas', 12: 'AutoCSSleep',
 }
-KNOWN_PACKAGES = {'15.8.4.0': 'FG28.2', '16.8.5.0': 'FG29.2', '17.8.6.0': 'FG30.1', '18.8.7.0': 'FG31.0', '19.8.8.0': 'FG32.0'}
+KNOWN_PACKAGES = {
+    '06.5.1.0': ('FG20.10', '503c45f89'),
+    '08.6.1.0': ('FG22.4', '8aa49d799'),
+    '10.7.0.0': ('FG24.3', '5117f25db'),
+    '11.8.0.0': ('FG25.4', 'a65babae1'),
+    '13.8.2.0': ('FG27.4', '85965b658'),
+    '14.8.3.0': ('FG27.5', '81371a5ed'),
+    '15.8.4.0': ('FG28.2', '791777c3b'),
+    '16.8.5.0': ('FG29.2', '9cd562102'),
+    '17.8.6.0': ('FG30.1', '6c36d978a'),
+    '18.8.7.0': ('FG31.0', '2d0405660'),
+    '19.8.8.0': ('FG32.0', 'dced143ae'),
+}
 
 
 def requested_jobs(args):
@@ -36,15 +48,16 @@ def requested_jobs(args):
     else:
         if not args.version or not re.fullmatch(r'\d+\.\d+\.\d+\.\d+', args.version):
             raise ValueError('supply the full release, e.g. 17.8.6.0, or --urls FILE')
-        if not args.git or not re.fullmatch(r'[0-9a-fA-F]{7,40}', args.git):
+        known_package, known_git = KNOWN_PACKAGES.get(args.version, (None, None))
+        git = known_git if args.git is None else args.git
+        if not git or not re.fullmatch(r'[0-9a-fA-F]{7,40}', git):
             raise ValueError('--git must contain the firmware git identifier')
         packages = args.package
         if not packages:
-            known = KNOWN_PACKAGES.get(args.version)
             # Observed FG generations are data_version + 13. Revisions are
             # independent: try .0/.1/.2 as candidates, never as a verified map.
             major = int(args.version.split('.')[0]) + 13
-            packages = [known] if known else [f'FG{major}.0', f'FG{major}.1', f'FG{major}.2']
+            packages = [known_package] if known_package else [f'FG{major}.0', f'FG{major}.1', f'FG{major}.2']
         if any(not re.fullmatch(r'FG\d+\.\d+', item) for item in packages):
             raise ValueError('--package expects FG<number>.<revision>')
         variants = args.vids or list(VARIANT_SUFFIXES)
@@ -53,7 +66,7 @@ def requested_jobs(args):
             if vid not in VARIANT_SUFFIXES:
                 raise ValueError(f'no suffix for VID {vid}; use --urls for an explicit URL')
             for package in dict.fromkeys(packages):
-                filename = f'{package}-{args.git.lower()}-CS04600.{args.version}.{vid:02d}.00.{VARIANT_SUFFIXES[vid]}.ota'
+                filename = f'{package}-{git.lower()}-CS04600.{args.version}.{vid:02d}.00.{VARIANT_SUFFIXES[vid]}.ota'
                 entries.append((vid, args.server.rstrip('/') + '/' + filename))
     if not entries:
         raise ValueError('URL list is empty')
@@ -351,7 +364,7 @@ def positive_seconds(text):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('version', nargs='?', help='full target release, e.g. 17.8.6.0')
-    parser.add_argument('--git', help='target firmware git identifier')
+    parser.add_argument('--git', help='firmware git identifier (default: known value for this release)')
     parser.add_argument('--vids', type=int, nargs='+', help='variants to download; default: all catalogued variants')
     parser.add_argument('--package', action='append', help='FG package prefix; repeat to try several candidates')
     parser.add_argument('--server', help='HTTP server base URL (default: select otaNNN from device ServiceHost gsmNNN)')
