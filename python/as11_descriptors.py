@@ -701,7 +701,7 @@ CONF_SIZE = 0x20000
 APPX_BASE = 0x40000
 LONG_NAME_SEARCH_BASE = APPX_BASE
 
-BOOT_VERSION_OFF = 0x4000
+BOOT_VERSION_OFFSETS = (0x4000, 0x6B04)
 BOOT_VERSION_SIZE = 0x20
 CONF_GIT_OFF = CONF_BASE + 0x68
 CONF_GIT_SIZE = 0x0A
@@ -1025,14 +1025,14 @@ class AS11Firmware:
         else:
             self.data = bytearray(data)
         self.path = path
-        self.input_offset = 0
-        if len(self.data) == FLASH_SIZE - CONF_BASE:
+        if len(self.data) not in (FLASH_SIZE, FLASH_SIZE - CONF_BASE):
+            raise ValueError("expected a full Air11 image or raw APCX, got %d bytes" % len(self.data))
+        self.input_offset = FLASH_SIZE - len(self.data)
+        if self.input_offset:
             # Keep descriptor offsets relative to FLASH_BASE for both formats.
-            self.input_offset = CONF_BASE
-            self.data[:0] = bytes(CONF_BASE)
-        self.readable_start = CONF_BASE if self.data[:8] == bytes(8) else 0
-        if len(self.data) < CONF_BASE + 0x108:
-            raise ValueError("firmware image is too small for an AS11 CONF block")
+            self.data[:0] = bytes(self.input_offset)
+        missing_fgbl = self.data[:8] == bytes(8) or self.data.count(0xFF, 0, CONF_BASE) == CONF_BASE
+        self.readable_start = CONF_BASE if missing_fgbl else 0
 
         self.data_version = self.u32(CONF_BASE)
         mt_ptr = self.u32(CONF_BASE + 0x104)
@@ -3038,8 +3038,6 @@ class AS11Firmware:
         platform_id = self.u32(CONF_BASE + 4)
         variant_id = self.u32(CONF_VID_OFF)
         git = self.ascii_version_field(CONF_GIT_OFF, CONF_GIT_SIZE)
-        boot_version = (self.ascii_version_field(BOOT_VERSION_OFF, BOOT_VERSION_SIZE)
-                        if self._file_range_ok(BOOT_VERSION_OFF, BOOT_VERSION_SIZE) else "")
         appx_version, appx_off = self.find_appx_version(git)
         dm_base = self.ascii_version_field(CONF_DATA_MODEL_OFF,
                                            CONF_DATA_MODEL_SIZE)
@@ -3056,13 +3054,19 @@ class AS11Firmware:
                 "git": git,
             },
         ]
-        if boot_version:
+        for offset in BOOT_VERSION_OFFSETS:
+            if not self._file_range_ok(offset, BOOT_VERSION_SIZE):
+                continue
+            boot_version = self.ascii_version_field(offset, BOOT_VERSION_SIZE)
+            if not re.fullmatch(r"\d+\.\d+\.\d+\.[0-9a-f]{7,40}", boot_version):
+                continue
             records.append({
                 "kind": "bootloader",
                 "version": boot_version,
                 "identifier": "SW%03d01.00.%s" % (platform_id, boot_version),
-                "offset": BOOT_VERSION_OFF,
+                "offset": offset,
             })
+            break
         if appx_version:
             rec = {
                 "kind": "appx",
@@ -4481,11 +4485,11 @@ def _run_edit(fw, args):
         fw.validate_conf_crc()
 
     edits, warnings = prepare_edits(fw, args.assignments)
-    conf_end = CONF_BASE + CONF_SIZE - 2
+    conf_crc_off = CONF_BASE + CONF_SIZE - 2
     for edit in edits:
         field = edit["field"]
         start = edit["rec"]["offset"] + field.offset
-        if start < CONF_BASE or start + field.size > conf_end:
+        if start < CONF_BASE or start + field.size > conf_crc_off:
             raise ValueError(
                 "%s.%s is outside editable CONF data" %
                 (fw.var_name(edit["vid"]) or "0x%04X" % edit["vid"],
@@ -4509,6 +4513,10 @@ def _run_edit(fw, args):
             )
         edit["new_rec"] = rec
 
+    signature_off = conf_crc_off - 512
+    if (fw.u32(signature_off - 8) == 1
+            and fw.data[CONF_BASE:signature_off] != work_fw.data[CONF_BASE:signature_off]):
+        warnings.append("editing CONF invalidates its signature for FGBL 2.1.0")
     if not args.dry_run:
         work_fw.write_output(args.output, overwrite=args.overwrite)
 

@@ -5,8 +5,10 @@ from dataclasses import dataclass
 import io
 import sys
 
+from .compiled_payload import CompiledPayloadUnavailable
 from .firmware_io import paths_alias
 from .patch_config import parse_patch_args
+from .patch_options import dest
 
 
 @dataclass(frozen=True)
@@ -29,11 +31,7 @@ class PatchOutcome:
 
 
 class PatchVersionUnavailable(ValueError):
-    """Version data cannot supply a patch; reported with the given status."""
-
-    def __init__(self, status, summary):
-        super().__init__(summary)
-        self.status = status
+    """The firmware version has no applicable implementation of this patch."""
 
 
 class TeeStream:
@@ -66,21 +64,31 @@ def print_patch_details(output, outcome, stream=None, include_summary=True):
         print('  ' + outcome.summary, file=stream)
 
 
-def apply_reported_patch(option, method, args, detail_log=None, deprecated=None):
+def _run_patch(option, method, args, deprecated, switch):
     if deprecated and not args.force_deprecated:
-        print('PATCH: %s [SKIP]' % option)
-        print('  ' + deprecated)
-        return PatchOutcome.skip(deprecated)
+        outcome = PatchOutcome.skip(deprecated)
+    else:
+        try:
+            outcome = method()
+        except PatchVersionUnavailable as exc:
+            outcome = PatchOutcome.skip(str(exc))
+        except CompiledPayloadUnavailable as exc:
+            if switch is None:
+                raise
+            outcome = PatchOutcome.skip(str(exc))
+    if not isinstance(outcome, PatchOutcome):
+        raise TypeError("%s returned %s instead of PatchOutcome" % (option, type(outcome).__name__))
+    if outcome.status == 'SKIP' and switch and getattr(args, dest(switch)) is True:
+        raise ValueError(f"--{switch}: {outcome.summary}")
+    return outcome
 
+
+def apply_reported_patch(option, method, args, detail_log=None, deprecated=None, *, switch=None):
+    """A switch ties this step to an individual y/n selection, including deferred work."""
     output = io.StringIO()
     try:
         with redirect_stdout(output):
-            outcome = method()
-        if not isinstance(outcome, PatchOutcome):
-            raise TypeError("%s returned %s instead of PatchOutcome" %
-                            (option, type(outcome).__name__))
-    except PatchVersionUnavailable as exc:
-        outcome = PatchOutcome(exc.status, str(exc))
+            outcome = _run_patch(option, method, args, deprecated, switch)
     except Exception:
         print('PATCH: %s [ERROR]' % option)
         if args.verbose or detail_log is None:
@@ -93,7 +101,7 @@ def apply_reported_patch(option, method, args, detail_log=None, deprecated=None)
         outcome = PatchOutcome.warn(outcome.summary, *outcome.details)
 
     print('PATCH: %s [%s]' % (option, outcome.status))
-    if deprecated:
+    if deprecated and args.force_deprecated:
         print('  deprecated: ' + deprecated)
     if args.verbose:
         print_patch_details(output.getvalue(), outcome)
@@ -122,7 +130,7 @@ def run_unreported_step(step, args, detail_log=None):
         print(output.getvalue(), end='', file=detail_log)
 
 
-def apply_patch_phases(platform, patches, args, detail_log=None):
+def apply_patch_phases(platform, patches, args, detail_log=None, *, require_explicit=False):
     """Apply the selected patches phase by phase; return their outcomes by option."""
     outcomes = {}
     for phase in platform.phases:
@@ -133,7 +141,8 @@ def apply_patch_phases(platform, patches, args, detail_log=None):
         print('\n=== ' + phase.name)
         for patch in selected:
             outcomes[patch.option] = apply_reported_patch(
-                patch.option, getattr(patches, patch.method), args, detail_log, patch.deprecated)
+                patch.option, getattr(patches, patch.method), args, detail_log, patch.deprecated,
+                switch=patch.option if require_explicit else None)
     return outcomes
 
 

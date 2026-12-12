@@ -195,11 +195,14 @@ class Platform:
         return value
 
     def dependency_errors(self, args):
+        return self.missing_dependencies({patch.option for patch in self.patches() if self.selected(args, patch)})
+
+    def missing_dependencies(self, enabled):
+        """Check dependencies against selected options or successfully applied patches."""
         errors = []
         for patch in self.patches():
-            if patch.requires and self.selected(args, patch):
-                missing = [option for option in patch.requires
-                           if not self.selected(args, self.patch(option))]
+            if patch.requires and patch.option in enabled:
+                missing = [option for option in patch.requires if option not in enabled]
                 if missing:
                     errors.append("--%s requires %s" % (
                         patch.option, " and ".join("--" + option for option in missing)))

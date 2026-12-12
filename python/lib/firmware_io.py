@@ -1,7 +1,39 @@
-"""Atomic output and input/output alias checks for firmware tools."""
+"""Shared firmware file I/O, block identifiers and CRC checks."""
+
+import binascii
 import os
 from pathlib import Path
 import tempfile
+
+
+class ImageError(Exception):
+    pass
+
+
+def read_file(path):
+    try:
+        return Path(path).read_bytes()
+    except OSError as exc:
+        raise ImageError(f"cannot read {path}: {exc}") from exc
+
+
+def read_ascii_id(data, offset, size=16, *, padding=b""):
+    raw = data[offset:offset + size]
+    if len(raw) != size:
+        return None
+    text = raw.split(b"\0", 1)[0].rstrip(padding)
+    try:
+        return text.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+
+
+def block_crc(block):
+    if len(block) < 2:
+        return None, None, False
+    stored = int.from_bytes(block[-2:], "big")
+    computed = binascii.crc_hqx(block[:-2], 0xFFFF)
+    return stored, computed, stored == computed
 
 
 def write_output(path, data, overwrite=False):

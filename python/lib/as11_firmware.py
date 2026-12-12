@@ -11,12 +11,283 @@
 #
 # See LICENSE in main repository for distribution license and additional restrictions.
 
-import binascii
-import os
+import hashlib
 import re
 import struct
+import sys
+from dataclasses import dataclass
+from pathlib import Path
 
 from .as11_conf_discovery import discover_conf_global_count, discover_dataitem_layout
+from .firmware_io import ImageError, block_crc, paths_alias, read_ascii_id, read_file, write_output
+
+
+AS11_FLASH_BASE = 0x08000000
+AS11_FULL_IMAGE_SIZE = 0x200000
+
+AS11_LAYOUT = {
+    "FGBL": (0x00000, 0x20000),
+    "CONF": (0x20000, 0x20000),
+    "APPL": (0x40000, 0x1C0000),
+}
+AS11_BLOCK_NAMES = tuple(AS11_LAYOUT)
+AS11_APCX_BLOCKS = ("CONF", "APPL")
+AS11_APCX_SIZE = AS11_FULL_IMAGE_SIZE - AS11_LAYOUT["CONF"][0]
+AS11_IMAGE_SIZES = (AS11_FULL_IMAGE_SIZE, AS11_APCX_SIZE)
+AS11_BID_SIZE = 0x20
+AS11_PLATFORM = "SIMPLICITY"
+FGBL_KEY_DIR = Path(__file__).resolve().parents[2] / "keys" / "fgbl"
+
+
+@dataclass(frozen=True)
+class Air11Bootloader:
+    bid_offset: int
+    layout: dict[str, tuple[int, int]]
+    crc_blocks: tuple[str, ...]
+    signed_blocks: tuple[str, ...]
+    accepts_fgbl_ota0005: bool
+    supports_secure_area_handoff: bool
+    public_key_offset: int | None = None
+    allow_crc_override: bool = False
+
+    def public_key_sha256(self, fgbl):
+        """Check the stored digest of the RSA modulus and exponent in FGBL."""
+        start = self.public_key_offset
+        if start is None:
+            raise ImageError("unknown FGBL public key location")
+        end = start + 512 + 3
+        digest = hashlib.sha256(fgbl[start:end]).digest()
+        if digest != fgbl[end:end + 32]:
+            raise ImageError("FGBL public key SHA-256 mismatch")
+        return digest
+
+
+AS11_BOOTLOADERS = {
+    "1.1.0.736edbdfd": Air11Bootloader(
+        bid_offset=0x4000, layout=AS11_LAYOUT,
+        crc_blocks=AS11_BLOCK_NAMES, signed_blocks=(),
+        accepts_fgbl_ota0005=True, supports_secure_area_handoff=False,
+        allow_crc_override=True),
+    "2.1.0.8046cc2bd": Air11Bootloader(
+        bid_offset=0x6B04, layout=AS11_LAYOUT,
+        crc_blocks=AS11_APCX_BLOCKS, signed_blocks=AS11_BLOCK_NAMES,
+        accepts_fgbl_ota0005=False, supports_secure_area_handoff=True,
+        public_key_offset=0x5914, allow_crc_override=False),
+}
+
+
+def as11_has_fgbl(data):
+    """Protected dumps have zero vectors. OTA extraction fills absent flash with 0xFF."""
+    if len(data) == AS11_APCX_SIZE or data[:8] == bytes(8):
+        return False
+    size = AS11_LAYOUT["FGBL"][1]
+    return data[:8] != b"\xFF" * 8 or data.count(0xFF, 0, size) != size
+
+
+def as11_boot_id(data):
+    if not as11_has_fgbl(data):
+        return None
+    unknown = None
+    for offset in dict.fromkeys(boot.bid_offset for boot in AS11_BOOTLOADERS.values()):
+        value = read_ascii_id(data, offset, AS11_BID_SIZE, padding=b"\xff")
+        if value in AS11_BOOTLOADERS:
+            if AS11_BOOTLOADERS[value].bid_offset == offset:
+                return value
+        elif value and re.fullmatch(r"\d+\.\d+\.\d+\.[0-9a-f]{7,40}", value):
+            unknown = value
+    return unknown
+
+
+def as11_layout_for_fgbl(data):
+    boot_id = as11_boot_id(data)
+    if boot_id not in AS11_BOOTLOADERS:
+        raise ImageError(f"unsupported Air11 bootloader ID {boot_id!r}")
+    return boot_id, AS11_BOOTLOADERS[boot_id].layout
+
+
+def as11_layout_for_image(data):
+    """Return the BID and file-relative locations of the available blocks."""
+    if len(data) not in AS11_IMAGE_SIZES:
+        raise ImageError(f"expected a full Air11 image or raw APCX, got {len(data)} bytes")
+    if not as11_has_fgbl(data):
+        base = AS11_FULL_IMAGE_SIZE - len(data)
+        return None, {name: (offset - base, size)
+                      for name, (offset, size) in AS11_LAYOUT.items() if name in AS11_APCX_BLOCKS}
+    return as11_layout_for_fgbl(data)
+
+
+def as11_standalone_block(data):
+    """Identify a standalone block independently of its CRC and signature."""
+    for boot in AS11_BOOTLOADERS.values():
+        layout = boot.layout
+        if len(data) == layout["CONF"][1]:
+            platform_id = struct.unpack_from("<I", data, 4)[0]
+            if platform_id == 46 and read_ascii_id(data, 0x18) == AS11_PLATFORM:
+                return "CONF", None, layout
+        for name in ("FGBL", "APPL"):
+            offset, size = layout[name]
+            if len(data) != size:
+                continue
+            stack, reset = struct.unpack_from("<II", data)
+            start = AS11_FLASH_BASE + offset
+            if not stack or stack % 4 or not (reset & 1) or not start <= reset < start + size:
+                continue
+            if name == "APPL":
+                return name, None, layout
+            bid, fgbl_layout = as11_layout_for_fgbl(data)
+            if fgbl_layout[name] == layout[name]:
+                return name, bid, fgbl_layout
+    return None
+
+
+def as11_has_crc(name, boot_id):
+    if not boot_id:
+        return name in AS11_APCX_BLOCKS
+    return name in AS11_BOOTLOADERS[boot_id].crc_blocks
+
+
+def fgbl_skf(digest):
+    return int.from_bytes(digest[:4], "little")
+
+
+def load_fgbl_public_key(path, *, expected_digest=None):
+    """Only trust a repository key whose identity matches its filename and FGBL."""
+    try:
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+    except ImportError as exc:
+        raise ImageError(f"{path.name}: Air11 RSA verification requires the cryptography package") from exc
+    try:
+        key = serialization.load_pem_public_key(read_file(path))
+    except (ValueError, UnsupportedAlgorithm) as exc:
+        raise ImageError(f"{path}: invalid FGBL public key") from exc
+    if not isinstance(key, rsa.RSAPublicKey) or key.key_size != 4096:
+        raise ImageError(f"{path}: expected an RSA-4096 public key")
+    numbers = key.public_numbers()
+    if numbers.e.bit_length() > 24:
+        raise ImageError(f"{path}: FGBL public exponent exceeds 3 bytes")
+    digest = hashlib.sha256(numbers.n.to_bytes(512, "big") + numbers.e.to_bytes(3, "big")).digest()
+    skf = fgbl_skf(digest)
+    if path.name != f"{skf:08x}.pem":
+        raise ImageError(f"{path}: public key has SKF 0x{skf:08x}")
+    if expected_digest is not None and digest != expected_digest:
+        raise ImageError(f"{path}: public key SHA-256 differs from FGBL")
+    return key
+
+
+def as11_signature_valid(data, signature, key):
+    """Verify a type 1 signature with one loaded RSA key."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import padding
+
+    pss = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32)
+    try:
+        key.verify(signature, data, pss, hashes.SHA256())
+    except InvalidSignature:
+        return False
+    return True
+
+
+@dataclass(frozen=True)
+class Air11Integrity:
+    boot_id: str | None
+    crc: tuple[int, int, bool] | None
+    signature_present: bool
+    signatures: dict[int, bool]
+    signature_errors: tuple[str, ...] = ()
+
+    def __str__(self):
+        checks = []
+        if self.crc:
+            stored, computed, valid = self.crc
+            state = "ok" if valid else f"bad, computed 0x{computed:04X}"
+            checks.append(f"crc=0x{stored:04X} ({state})")
+        if not self.signature_present:
+            checks.append("RSA-PSS=absent")
+        elif not self.signatures and not self.signature_errors:
+            checks.append("RSA-PSS=present")
+        for skf, valid in self.signatures.items():
+            state = "ok" if valid else "invalid"
+            checks.append(f"RSA-PSS (SKF 0x{skf:08x})={state}")
+        for error in self.signature_errors:
+            checks.append(f"RSA-PSS=not checked ({error})")
+        return " ".join(checks)
+
+
+class Air11Verifier:
+    """Report block checks for one bootloader or all known keys if FGBL is absent."""
+
+    def __init__(self, boot_id, *, fgbl=None, skf=None, layout=AS11_LAYOUT):
+        self.boot_id = boot_id
+        self.boot = AS11_BOOTLOADERS.get(boot_id)
+        self.layout = self.boot.layout if self.boot else layout
+        self.keys = {}
+        self.key_errors = []
+        if boot_id and self.boot is None:
+            raise ImageError(f"unsupported Air11 bootloader ID {boot_id!r}")
+        try:
+            self._load_keys(fgbl, skf)
+        except (ImageError, OSError) as exc:
+            self.key_errors.append(str(exc))
+
+    def _load_keys(self, fgbl, skf):
+        digest = None
+        if self.boot:
+            if not self.boot.signed_blocks:
+                return
+            if fgbl is not None:
+                digest = self.boot.public_key_sha256(fgbl)
+                skf = fgbl_skf(digest)
+            if skf is None:
+                raise ImageError(f"FGBL {self.boot_id} SKF is unknown")
+            path = FGBL_KEY_DIR / f"{skf:08x}.pem"
+            if not path.is_file():
+                raise ImageError(f"unknown FGBL public key (SKF 0x{skf:08x})")
+            paths = [path]
+        else:
+            paths = sorted(FGBL_KEY_DIR.glob("*.pem"))
+            if not paths:
+                raise ImageError(f"no FGBL public keys in {FGBL_KEY_DIR}")
+
+        for path in paths:
+            if not re.fullmatch(r"[0-9a-f]{8}\.pem", path.name):
+                self.key_errors.append(f"{path}: expected an eight-digit lowercase SKF filename")
+                continue
+            try:
+                self.keys[int(path.stem, 16)] = load_fgbl_public_key(path, expected_digest=digest)
+            except ImageError as exc:
+                self.key_errors.append(str(exc))
+
+    def check(self, name, block):
+        if name == "FGBL" and not self.boot_id:
+            raise ImageError("unsupported Air11 bootloader ID")
+        expected = self.layout[name][1]
+        if len(block) != expected:
+            raise ImageError(f"{name}: expected {expected} bytes, got {len(block)}")
+        crc = block_crc(block) if as11_has_crc(name, self.boot_id) else None
+        end = len(block) - 512 - (2 if crc is not None else 0)
+        present = int.from_bytes(block[end - 8:end - 4], "little") == 1
+        if not present or (self.boot and name not in self.boot.signed_blocks):
+            return Air11Integrity(self.boot_id, crc, present, {})
+        signatures = {}
+        if self.keys:
+            data, signature = bytes(block[:end]), bytes(block[end:end + 512])
+            signatures = {skf: as11_signature_valid(data, signature, key) for skf, key in self.keys.items()}
+        return Air11Integrity(self.boot_id, crc, present, signatures, tuple(self.key_errors))
+
+
+def as11_integrity_error(name: str, result: Air11Integrity, *, allow_crc_mismatch=False) -> str | None:
+    """Check a block against the integrity requirements of its selected FGBL."""
+    boot = AS11_BOOTLOADERS.get(result.boot_id)
+    if boot and name in boot.signed_blocks:
+        # A known FGBL selects exactly one trusted key.
+        if result.signature_errors or len(result.signatures) != 1 or not all(result.signatures.values()):
+            return f"{name}: FGBL {result.boot_id} requires a valid signature. {result}"
+    if result.crc and not result.crc[2] and not allow_crc_mismatch:
+        return f"{name} CRC mismatch: {result}"
+    return None
 
 
 DATAITEM_FLAG_MASKS = {
@@ -35,23 +306,11 @@ DATAITEM_FLAG_MASKS = {
 }
 
 
-def crc16_ccitt_false(data, crc=0xFFFF):
-    return binascii.crc_hqx(data, crc)
-
-
 class S11Firmware(object):
 
-    FLASH_BASE = 0x08000000
-
-    FGBL_OFF = 0x00000
-    FGBL_SIZE = 0x20000
-    CONF_OFF = 0x20000
-    CONF_SIZE = 0x20000
-    APPL_OFF = 0x40000
-    APPL_SIZE = 0x1C0000
+    FLASH_BASE = AS11_FLASH_BASE
 
     GLOBALS_REL = 0x104
-    BID_OFFSET = FGBL_OFF + 0x4000
 
     G1_STRIDE = 10
     G2_STRIDE = 32
@@ -105,58 +364,70 @@ class S11Firmware(object):
     }
 
     def __init__(self, fileobj):
+        self.input_path = getattr(fileobj, "name", None)
         self.fw = bytearray(fileobj.read())
-        self.input_offset = 0
-        if len(self.fw) == self.CONF_SIZE + self.APPL_SIZE:
+        self.bid, layout = as11_layout_for_image(self.fw)
+        self.has_fgbl = "FGBL" in layout
+        self.layout = layout if self.has_fgbl else AS11_LAYOUT
+        self.input_offset = AS11_FULL_IMAGE_SIZE - len(self.fw)
+        if self.input_offset:
             # Keep all internal offsets relative to the flash base.
-            self.input_offset = self.CONF_OFF
-            self.fw[:0] = bytes(self.CONF_OFF)
-        self.has_fgbl = self.fw[:8] != bytes(8)
-        self.crcfunc = crc16_ccitt_false
+            self.fw[:0] = bytes(self.input_offset)
+        self.FGBL_OFF, self.FGBL_SIZE = self.layout["FGBL"]
+        self.CONF_OFF, self.CONF_SIZE = self.layout["CONF"]
+        self.APPL_OFF, self.APPL_SIZE = self.layout["APPL"]
+        self._missing_fgbl = None if self.has_fgbl else bytes(self.fw[:self.CONF_OFF])
         self._rpc_json_index = None
         self._conf_free = None
 
-        self.validate()
-        self.setup_arrays()
-        self.short_names = self.build_short_names()
-        self.appl_nodes = self.build_appl_nodes()
-
-    def validate(self):
-        if len(self.fw) < self.APPL_OFF + self.APPL_SIZE:
-            raise IOError("Expected a full S11 firmware image or a 1920 KiB APCX image")
-
         self.data_version = self.u32(self.CONF_OFF)
-        self.bid = self.read_str(self.BID_OFFSET, 16) if self.has_fgbl else ""
         self.platform = self.read_str(self.CONF_OFF + 0x18, 16)
         self.model = self.read_str(self.CONF_OFF + 0x28, 16)
         self.codename = self.read_str(self.CONF_OFF + 0x38, 16)
         self.appl_ver = self.find_app_version() or "unknown"
 
-        if self.platform != "SIMPLICITY":
+        if self.platform != AS11_PLATFORM:
             raise IOError("Not an AS11 firmware (platform='%s')" % self.platform)
 
+        self.verifier = Air11Verifier(self.bid, fgbl=self.fw)
+        self.input_checks = {
+            name: self.verifier.check(name, self.fw[off:off + size])
+            for name, off, size in self.blocks()
+        }
+        self._unverified_blocks = {}
+        self._prepared = False
+
+    def print_info(self):
         print("Firmware Info:")
         print("  Bootloader       " + (self.bid if self.has_fgbl else "unavailable"))
         print("  Application      " + self.appl_ver)
         print("  Platform         %s / %s / %s" % (self.platform, self.model, self.codename))
+        for name, result in self.input_checks.items():
+            print(f"  {name:<16} {result}")
 
-        bad_crcs = []
+    def prepare_for_patching(self):
+        """Check the input before building the descriptor and application indexes."""
         for name, off, size in self.blocks():
-            crc_off = off + size - 2
-            stored = (self.fw[crc_off] << 8) | self.fw[crc_off + 1]
-            computed = self.crcfunc(bytes(self.fw[off:crc_off]))
-            if stored != computed:
-                bad_crcs.append("%s stored=0x%04X computed=0x%04X" %
-                                (name, stored, computed))
-        if bad_crcs:
-            raise ValueError("invalid input firmware CRC: %s" %
-                             ", ".join(bad_crcs))
+            result = self.input_checks[name]
+            if result.crc and not result.crc[2]:
+                raise ValueError(f"input {name} CRC mismatch: {result}")
+            if name == "FGBL":
+                if error := as11_integrity_error(name, result):
+                    raise ValueError(f"invalid input firmware: {error}")
+            elif not self.has_fgbl and result.signature_present and not any(result.signatures.values()):
+                # Detect changes to signed APCX data even without a matching public key.
+                length = size - (2 if result.crc else 0)
+                self._unverified_blocks[name] = (length, hashlib.sha256(self.fw[off:off + length]).digest())
+
+        self.setup_arrays()
+        self.short_names = self.build_short_names()
+        self.appl_nodes = self.build_appl_nodes()
+        self._prepared = True
 
     def blocks(self):
-        if self.has_fgbl:
-            yield "FGBL", self.FGBL_OFF, self.FGBL_SIZE
-        yield "CONF", self.CONF_OFF, self.CONF_SIZE
-        yield "APPL", self.APPL_OFF, self.APPL_SIZE
+        names = AS11_BLOCK_NAMES if self.has_fgbl else AS11_APCX_BLOCKS
+        for name in names:
+            yield name, *self.layout[name]
 
     def find_app_version(self):
         last = None
@@ -715,15 +986,38 @@ class S11Firmware(object):
 
     def fix_crcs(self):
         print("Updating checksums")
-        for _, off, size in self.blocks():
-            crc_off = off + size - 2
-            new_crc = self.crcfunc(bytes(self.fw[off:crc_off]))
-            self.fw[crc_off] = (new_crc >> 8) & 0xFF
-            self.fw[crc_off + 1] = new_crc & 0xFF
+        for name, off, size in self.blocks():
+            if not as11_has_crc(name, self.bid):
+                continue
+            _, new_crc, _ = block_crc(self.fw[off:off + size])
+            struct.pack_into(">H", self.fw, off + size - 2, new_crc)
             print("  block @0x%05X (%d bytes) -> CRC %04X" % (off, size, new_crc))
 
     def write_output(self, filename, overwrite=False):
-        if os.path.exists(filename) and not overwrite:
-            raise IOError("File " + filename + " exists already.")
-        with open(filename, "wb") as f:
-            f.write(memoryview(self.fw)[self.input_offset:])
+        if not self._prepared:
+            raise ValueError("firmware has not been prepared for patching")
+        if self.input_path and paths_alias(self.input_path, filename):
+            raise ValueError("input and output images must have different paths")
+        if len(self.fw) != AS11_FULL_IMAGE_SIZE or as11_boot_id(self.fw) != self.bid:
+            raise ValueError("patching changed the image size or bootloader identity")
+        if not self.has_fgbl and self.fw[:self.CONF_OFF] != self._missing_fgbl:
+            raise ValueError("patching changed the unavailable FGBL region")
+        for name, off, size in self.blocks():
+            result = self.verifier.check(name, self.fw[off:off + size])
+            if result.crc and not result.crc[2]:
+                raise ValueError(f"output {name} CRC mismatch: {result}")
+            if error := as11_integrity_error(name, result):
+                if name == "FGBL":
+                    raise ValueError(f"refusing to write a modified signed FGBL: {error}")
+                print(f"warning: {name} {result}. FGBL {self.bid} will reject this image.", file=sys.stderr)
+                continue
+            if name in self._unverified_blocks:
+                length, original = self._unverified_blocks[name]
+                if hashlib.sha256(self.fw[off:off + length]).digest() != original:
+                    print(f"warning: {name} changed without a new signature. "
+                          "Bootloaders requiring signed images will reject it.", file=sys.stderr)
+            for skf, valid in self.input_checks[name].signatures.items():
+                if valid and not result.signatures.get(skf):
+                    print(f"warning: {name} signature invalid after patching. "
+                          f"FGBL with SKF 0x{skf:08x} will reject this image.", file=sys.stderr)
+        write_output(filename, memoryview(self.fw)[self.input_offset:], overwrite=overwrite)

@@ -8,6 +8,7 @@ import struct
 
 from lib.as11_conf_discovery import discover_edf_schema_layout
 from lib.as11_firmware import S11Firmware
+from lib.patch_runner import exit_with
 
 
 STREAM_HEADER_SIZE = 16
@@ -797,6 +798,8 @@ def main(argv=None):
     args = build_arg_parser().parse_args(argv)
     with open(args.infile, "rb") as f:
         asf = S11Firmware(f)
+    asf.print_info()
+    asf.prepare_for_patching()
     patch_edf_superset(asf)
     asf.fix_crcs()
     asf.write_output(args.outfile, args.overwrite)
@@ -804,4 +807,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    exit_with(main)

@@ -53,7 +53,7 @@ import os
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 
@@ -81,18 +81,23 @@ from as11_rpc import (  # noqa: E402
     Transport, TransportError, FramingError, build_request,
 )
 from resmed_credentials import load_all_credentials  # noqa: E402
+from lib.as11_firmware import (  # noqa: E402
+    AS11_APCX_BLOCKS, AS11_BLOCK_NAMES, AS11_BOOTLOADERS, AS11_FLASH_BASE as FLASH_BASE,
+    AS11_FULL_IMAGE_SIZE as FULL_FLASH_SIZE, AS11_IMAGE_SIZES, AS11_LAYOUT,
+    Air11Integrity, Air11Verifier, as11_boot_id, as11_has_fgbl, as11_integrity_error,
+    as11_layout_for_fgbl, as11_layout_for_image, as11_standalone_block,
+)
 from lib.as11_patch_versions import (  # noqa: E402
     AS11_OTA_COMPATIBILITY_FINGERPRINT_PRESETS,
     AS11_OTA_FGBL_COMPATIBILITY_FINGERPRINTS,
 )
-from lib.firmware_io import paths_alias, write_output  # noqa: E402
-import resmed_image  # noqa: E402
+from lib.firmware_io import ImageError, block_crc, paths_alias, read_file, write_output  # noqa: E402
 
 
 log = logging.getLogger("as11.flash")
 
 
-_FORCE_HELP = "override local container and image validation failures"
+_FORCE_FLASH_HELP = "allow a block CRC16 mismatch if the device will boot with FGBL 1.1.0"
 
 
 MAGIC          = b"OTA!"
@@ -113,22 +118,14 @@ XFER_RAW_BYTES    = 500
 LONG_RPC_TIMEOUT  = 120.0
 BLOCK_RPC_TIMEOUT = 15.0
 
-FLASH_BASE       = 0x08000000
-FULL_FLASH_SIZE  = 0x00200000
-
-
-
 @dataclass(frozen=True)
 class TargetRegion:
     code: str
-    flash_start: int
-    size: int
+    layout: dict[str, tuple[int, int]] = field(default_factory=lambda: AS11_LAYOUT, repr=False, hash=False)
     conf_appl_compatibility_fingerprint_required: bool = False
     fgbl_appl_compatibility_fingerprint_required: bool = False
     danger_flag: str | None = None
     notes: str = ""
-    # True for primitive HW regions that each carry their own CRC16-CCITT
-    atomic: bool = False
 
     def __post_init__(self) -> None:
         if len(self.code.encode("ascii")) != 4:
@@ -137,8 +134,24 @@ class TargetRegion:
                 f"got {self.code!r}")
 
     @property
+    def blocks(self) -> tuple[str, ...]:
+        if self.code == "FGCB":
+            return AS11_BLOCK_NAMES
+        if self.code == "APCX":
+            return AS11_APCX_BLOCKS
+        return (self.code,)
+
+    @property
     def full_image_offset(self) -> int:
-        return self.flash_start - FLASH_BASE
+        return self.layout[self.blocks[0]][0]
+
+    @property
+    def flash_start(self) -> int:
+        return FLASH_BASE + self.full_image_offset
+
+    @property
+    def size(self) -> int:
+        return sum(self.layout[name][1] for name in self.blocks)
 
     @property
     def flash_end(self) -> int:
@@ -157,28 +170,25 @@ class SegmentEntry:
 
 TARGETS: dict[str, TargetRegion] = {
     "APPL": TargetRegion(
-        "APPL", flash_start=0x08040000, size=0x001C0000,
+        "APPL",
         conf_appl_compatibility_fingerprint_required=True,
         fgbl_appl_compatibility_fingerprint_required=True,
-        atomic=True,
         notes="main app image"),
     "CONF": TargetRegion(
-        "CONF", flash_start=0x08020000, size=0x00020000,
+        "CONF",
         conf_appl_compatibility_fingerprint_required=True,
-        atomic=True,
         notes="config/aux block before app"),
     "APCX": TargetRegion(
-        "APCX", flash_start=0x08020000, size=0x001E0000,
+        "APCX",
         fgbl_appl_compatibility_fingerprint_required=True,
         notes="combined CONF+APPL range"),
     "FGBL": TargetRegion(
-        "FGBL", flash_start=0x08000000, size=0x00020000,
+        "FGBL",
         fgbl_appl_compatibility_fingerprint_required=True,
-        atomic=True,
         danger_flag="include_bootloader",
         notes="bootloader / low updater region"),
     "FGCB": TargetRegion(
-        "FGCB", flash_start=0x08000000, size=0x00200000,
+        "FGCB",
         danger_flag="include_bootloader",
         notes="complete internal flash image"),
 }
@@ -203,8 +213,6 @@ BLOCK_ALIASES: dict[str, str] = {
 COMPATIBILITY_FINGERPRINT_PRESETS = AS11_OTA_COMPATIBILITY_FINGERPRINT_PRESETS
 
 
-
-
 def u32_le(value: int) -> bytes:
     if not 0 <= value <= 0xFFFFFFFF:
         raise ValueError(f"u32 out of range: {value!r}")
@@ -223,51 +231,61 @@ def crc32_final(data: bytes) -> int:
     return binascii.crc32(data) & 0xFFFFFFFF
 
 
-def crc16_ccitt(data: bytes) -> int:
-    crc = 0xFFFF
-    for b in data:
-        crc ^= b << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021 if crc & 0x8000 else crc << 1) & 0xFFFF
-    return crc
-
-
 def regions_in_payload(target: TargetRegion) -> list[tuple[str, int, int]]:
-    t_start = target.full_image_offset
-    t_end   = t_start + target.size
-    atomics = sorted((t for t in TARGETS.values() if t.atomic),
-                     key=lambda t: t.full_image_offset)
-    return [(hw.code, hw.full_image_offset - t_start, hw.size)
-            for hw in atomics
-            if hw.full_image_offset >= t_start
-            and hw.full_image_offset + hw.size <= t_end]
+    start = target.full_image_offset
+    regions = []
+    for name in target.blocks:
+        offset, size = target.layout[name]
+        regions.append((name, offset - start, size))
+    return regions
 
 
-def verify_payload_crcs(payload: bytes, target: TargetRegion
-                        ) -> list[tuple[str, int, int, bool]]:
-    out = []
-    for (name, off, size) in regions_in_payload(target):
-        if off + size > len(payload):
-            continue
-        stored   = int.from_bytes(payload[off + size - 2:off + size], "big")
-        computed = crc16_ccitt(payload[off:off + size - 2])
-        out.append((name, stored, computed, stored == computed))
-    return out
+@dataclass(frozen=True)
+class CheckedPayload:
+    target: TargetRegion
+    data: bytes
+    checks: dict[str, Air11Integrity]
+
+    def checks_for_device(self, bid: str, skf: int | None) -> dict[str, Air11Integrity]:
+        """Select the running bootloader's key only when the update retains it."""
+        if "FGBL" in self.checks:
+            return self.checks
+        boot = AS11_BOOTLOADERS[bid]
+        checks = {}
+        verifier = None
+        for name, off, size in regions_in_payload(self.target):
+            result = self.checks[name]
+            signed = name in boot.signed_blocks
+            same_coverage = (result.crc is not None) == (name in boot.crc_blocks)
+            if same_coverage and (not signed or skf in result.signatures):
+                signatures = {skf: result.signatures[skf]} if signed else {}
+                checks[name] = replace(result, boot_id=bid, signatures=signatures, signature_errors=())
+            else:
+                if verifier is None:
+                    verifier = Air11Verifier(bid, skf=skf)
+                checks[name] = verifier.check(name, self.data[off:off + size])
+        return checks
 
 
-def fix_payload_crcs(payload: bytes, target: TargetRegion
-                     ) -> tuple[bytes, list[tuple[str, int]]]:
-    """Return (patched_payload, [(region, new_crc), ...])."""
-    buf = bytearray(payload)
-    fixed = []
-    for (name, off, size) in regions_in_payload(target):
-        if off + size > len(buf):
-            continue
-        crc = crc16_ccitt(bytes(buf[off:off + size - 2]))
-        buf[off + size - 2] = (crc >> 8) & 0xFF
-        buf[off + size - 1] = crc & 0xFF
-        fixed.append((name, crc))
-    return bytes(buf), fixed
+def check_payload(payload: bytes, target: TargetRegion, *, fix_crc: bool = False) -> CheckedPayload:
+    """Check the supplied bytes with the incoming FGBL, or all known keys for a partial update."""
+    bid = as11_boot_id(payload) if "FGBL" in target.blocks else None
+    verifier = Air11Verifier(bid, fgbl=payload, layout=target.layout)
+    target = replace(target, layout=verifier.layout)
+    if len(payload) != target.size:
+        raise ImageError(f"{target.code}: expected {target.size} bytes, got {len(payload)}")
+    checks = {}
+    buf = bytearray(payload) if fix_crc else None
+    for name, off, size in regions_in_payload(target):
+        result = verifier.check(name, payload[off:off + size])
+        if fix_crc and result.crc and not result.crc[2]:
+            crc = result.crc[1]
+            buf[off + size - 2:off + size] = crc.to_bytes(2, "big")
+            # The CRC footer lies outside the signed bytes.
+            result = replace(result, crc=block_crc(buf[off:off + size]))
+            print(f"  fixed {name} CRC -> 0x{crc:04X}")
+        checks[name] = result
+    return CheckedPayload(target, bytes(buf) if fix_crc else bytes(payload), checks)
 
 
 def build_segment_table(segments: list[SegmentEntry]) -> bytes:
@@ -328,20 +346,8 @@ def parse_0005_segments(descriptor: bytes, rest: bytes,
     }
 
 
-def target_payload_slice(info: dict) -> tuple[int, int] | None:
-    off = info.get("target_payload_offset")
-    size = info.get("target_payload_size")
-    if off is None or size is None:
-        return None
-    return int(off), int(size)
-
-
-def parse_u32(text: str | None, *, name: str) -> int | None:
-    if text is None:
-        return None
+def parse_u32(text: str) -> int:
     s = text.strip().replace("_", "")
-    if not s:
-        return None
     try:
         if s.lower().startswith("0x"):
             value = int(s, 16)
@@ -351,10 +357,10 @@ def parse_u32(text: str | None, *, name: str) -> int | None:
             value = int(s, 10)
     except ValueError as e:
         raise argparse.ArgumentTypeError(
-            f"{name} is not an integer: {text!r}") from e
+            f"not an integer: {text!r}") from e
     if not 0 <= value <= 0xFFFFFFFF:
         raise argparse.ArgumentTypeError(
-            f"{name} does not fit in u32: {text!r}")
+            f"value does not fit in u32: {text!r}")
     return value
 
 
@@ -369,8 +375,8 @@ def normalize_version(raw: str | None) -> str | None:
     return m.group(1) if m else None
 
 
-def fetch_fg_security_fingerprint(t: Transport) -> int | None:
-    """Resolve descriptor offset 0x10 through the public RPC tags."""
+def fetch_fg_security_fingerprint(t: Transport, *, for_descriptor: bool = True) -> int | None:
+    """Only the OTA descriptor uses zero when boot information is unavailable."""
     try:
         resp = t.rpc("Get", ["_SBA", "_SKF"], timeout=10.0)
     except Exception as e:
@@ -381,23 +387,24 @@ def fetch_fg_security_fingerprint(t: Transport) -> int | None:
         log.warning("Get(_SBA,_SKF) returned unexpected shape: %r", result)
         return None
 
-    enabled = result.get("_SBA")
+    available = result.get("_SBA")
     fingerprint = result.get("_SKF")
-    log.info("device reports _SBA=%r  _SKF=%r", enabled, fingerprint)
+    log.info("device reports _SBA=%r  _SKF=%r", available, fingerprint)
 
-    if enabled == "No":
-        return 0
-    if enabled != "Yes" or fingerprint is None:
+    if available == "No":
+        return 0 if for_descriptor else None
+    if available != "Yes" or fingerprint is None:
         log.warning("unexpected FG security values: _SBA=%r _SKF=%r",
-                    enabled, fingerprint)
+                    available, fingerprint)
         return None
     try:
-        value = (int(fingerprint, 0) if isinstance(fingerprint, str)
-                 else int(fingerprint))
-        return value & 0xFFFFFFFF
-    except (TypeError, ValueError):
-        log.warning("Get(_SKF) returned %r; can't coerce to int", fingerprint)
+        value = int(fingerprint, 0) if isinstance(fingerprint, str) else fingerprint
+    except ValueError:
+        value = None
+    if type(value) is not int or not -0x80000000 <= value <= 0xFFFFFFFF:
+        log.warning("Get(_SKF) returned an invalid 32-bit fingerprint: %r", fingerprint)
         return None
+    return value & 0xFFFFFFFF
 
 
 def fetch_firmware_identifier(t: Transport, name: str) -> str | None:
@@ -458,10 +465,6 @@ def firmware_sources(args) -> list[tuple[str, str, TargetRegion]]:
     ]
 
 
-def contained_region_codes(region: TargetRegion) -> tuple[str, ...]:
-    return tuple(name for name, _off, _size in regions_in_payload(region))
-
-
 def resolve_target_from_args(args) -> TargetRegion:
     sources = firmware_sources(args)
     if not sources:
@@ -470,11 +473,11 @@ def resolve_target_from_args(args) -> TargetRegion:
 
     if (block := getattr(args, "block", None)) is not None:
         target = resolve_block(block)
-        required = set(contained_region_codes(target))
+        required = set(target.blocks)
         available = {
             code
             for _label, _path, source_region in sources
-            for code in contained_region_codes(source_region)
+            for code in source_region.blocks
         }
         missing = required - available
         if missing:
@@ -594,121 +597,79 @@ def parse_key(key_hex: str | None, key_file: str | None,
 
 
 
-def load_payload(args, target: TargetRegion) -> bytes:
-    """Load the selected regions and assemble the inferred target range."""
-    sources = firmware_sources(args)
-    required = contained_region_codes(target)
-    cache: dict[str, bytes] = {}
+def load_payload(args, target: TargetRegion) -> tuple[TargetRegion, bytes]:
+    """Slice each source using its own file offsets and assemble the target in flash order."""
+    paths = {region.code: path for _, path, region in firmware_sources(args)}
+    cache = {}
     pieces: dict[str, bytes] = {}
+    for code in target.blocks:
+        path = paths.get(code) or paths["FGCB"]
+        if path not in cache:
+            data = read_file(path)
+            layout = as11_layout_for_image(data)[1] if len(data) in AS11_IMAGE_SIZES else None
+            cache[path] = data, layout
+        data, layout = cache[path]
+        if layout is None:
+            if code not in paths:
+                raise SystemExit(f"{path}: --full expects a full image or raw APCX")
+            block = as11_standalone_block(data)
+            if not block:
+                raise SystemExit(f"{path}: unrecognized Air11 {code} block ({len(data)} bytes)")
+            actual, _, block_layout = block
+            if actual != code:
+                raise SystemExit(f"{path}: expected {code}, found {actual}")
+            if len(target.blocks) == 1:
+                target = replace(target, layout=block_layout)
+            pieces[code] = data
+        else:
+            if code not in layout:
+                raise SystemExit(f"{path}: {code} unavailable in input image")
+            if "FGBL" in layout and "FGBL" not in target.blocks:
+                target = replace(target, layout=layout)
+            start, size = layout[code]
+            pieces[code] = data[start:start + size]
 
-    def read_source(path: str) -> bytes:
-        try:
-            if path not in cache:
-                cache[path] = Path(path).read_bytes()
-            return cache[path]
-        except OSError as exc:
-            raise SystemExit(f"{path}: {exc}") from exc
-
-    # A full image supplies every region not replaced by an explicit source.
-    for label, path, region in sources:
-        if region.code != "FGCB":
-            continue
-        data = read_source(path)
-        if len(data) != FULL_FLASH_SIZE:
-            raise SystemExit(
-                f"{path}: {label} expects a {FULL_FLASH_SIZE}-byte full "
-                f"internal image; got {len(data)} bytes")
-        for code in required:
-            part = TARGETS[code]
-            start = part.full_image_offset
-            pieces[code] = data[start:start + part.size]
-
-    # Regional arguments override the corresponding slice from --full.
-    for label, path, region in sources:
-        if region.code == "FGCB" or region.code not in required:
-            continue
-        data = read_source(path)
-        if len(data) == region.size:
-            pieces[region.code] = data
-            continue
-        if len(data) == FULL_FLASH_SIZE:
-            start = region.full_image_offset
-            pieces[region.code] = data[start:start + region.size]
-            continue
-
-        expected = (f"a {region.size}-byte raw {region.code} region or "
-                    f"a {FULL_FLASH_SIZE}-byte full internal image")
-        raise SystemExit(
-            f"{path}: {label} expects {expected}; got {len(data)} bytes")
-
-    return b"".join(pieces[code] for code in required)
-
-
-def _auto_preset_needed(args, target: TargetRegion) -> bool:
-    """
-    False when the target ignores both compatibility fingerprints, or when
-    the user supplied explicit overrides for every required fingerprint.
-    """
-    if (not target.conf_appl_compatibility_fingerprint_required
-            and not target.fgbl_appl_compatibility_fingerprint_required):
-        return False
-    have_conf_appl = parse_u32(
-        getattr(args, "conf_appl_compatibility_fingerprint", None),
-        name="conf_appl_compatibility_fingerprint",
-    ) is not None
-    have_fgbl_appl = parse_u32(
-        getattr(args, "fgbl_appl_compatibility_fingerprint", None),
-        name="fgbl_appl_compatibility_fingerprint",
-    ) is not None
-    if (target.conf_appl_compatibility_fingerprint_required
-            and not have_conf_appl):
-        return True
-    if (target.fgbl_appl_compatibility_fingerprint_required
-            and not have_fgbl_appl):
-        return True
-    return False
+    if "FGBL" in pieces:
+        if not as11_has_fgbl(pieces["FGBL"]):
+            raise SystemExit("FGBL unavailable in input image")
+        _, layout = as11_layout_for_fgbl(pieces["FGBL"])
+        target = replace(target, layout=layout)
+    for code, data in pieces.items():
+        expected = target.layout[code][1]
+        if len(data) != expected:
+            raise SystemExit(f"{code}: expected {expected} bytes, got {len(data)}")
+    return target, b"".join(pieces[code] for code in target.blocks)
 
 
 def resolve_descriptor_fingerprints(
-        args, target: TargetRegion, *, detected_fingerprints: dict[str, int] | None = None
-        ) -> tuple[int, int, int]:
-    """Combine detected or preset fingerprints with explicit overrides."""
+        args, target: TargetRegion, *, transport: Transport | None = None,
+        device_id: str | None = None, device_skf: int | None = None,
+        ) -> tuple[int, int, int] | None:
+    """Return descriptor values, or None when a dry run needs automatic detection."""
+    conf_appl = args.conf_appl_compatibility_fingerprint
+    fgbl_appl = args.fgbl_appl_compatibility_fingerprint
+    security = args.fg_security_fingerprint
+    need_conf = target.conf_appl_compatibility_fingerprint_required
+    need_fgbl = target.fgbl_appl_compatibility_fingerprint_required
+    if (need_conf and conf_appl == 0) or (need_fgbl and fgbl_appl == 0):
+        raise SystemExit(f"{target.code} requires nonzero compatibility fingerprints")
 
-    conf_appl_compatibility_fingerprint = parse_u32(
-        args.conf_appl_compatibility_fingerprint,
-        name="conf_appl_compatibility_fingerprint",
-    )
-    fgbl_appl_compatibility_fingerprint = parse_u32(
-        args.fgbl_appl_compatibility_fingerprint,
-        name="fgbl_appl_compatibility_fingerprint",
-    )
-    fg_security_fingerprint = parse_u32(
-        getattr(args, "fg_security_fingerprint", None),
-        name="fg_security_fingerprint",
-    )
+    preset = COMPATIBILITY_FINGERPRINT_PRESETS.get(args.fingerprint_preset, {})
+    need_preset = (need_conf and conf_appl is None) or (need_fgbl and fgbl_appl is None)
+    if args.fingerprint_preset == "auto" and need_preset:
+        if transport is not None:
+            preset = detect_compatibility_fingerprints(transport, target, device_id)
+        elif getattr(args, "dry_run", False):
+            return None
 
-    if args.fingerprint_preset == "auto":
-        preset = detected_fingerprints or {}
-    else:
-        preset = COMPATIBILITY_FINGERPRINT_PRESETS.get(args.fingerprint_preset, {})
-    if conf_appl_compatibility_fingerprint is None:
-        conf_appl_compatibility_fingerprint = preset.get("conf_appl_compatibility_fingerprint")
-    if fgbl_appl_compatibility_fingerprint is None:
-        fgbl_appl_compatibility_fingerprint = preset.get("fgbl_appl_compatibility_fingerprint")
-
-    if conf_appl_compatibility_fingerprint is None:
-        conf_appl_compatibility_fingerprint = 0
-    if fgbl_appl_compatibility_fingerprint is None:
-        fgbl_appl_compatibility_fingerprint = 0
-    if fg_security_fingerprint is None:
-        fg_security_fingerprint = 0
-
+    if conf_appl is None:
+        conf_appl = preset.get("conf_appl_compatibility_fingerprint", 0)
+    if fgbl_appl is None:
+        fgbl_appl = preset.get("fgbl_appl_compatibility_fingerprint", 0)
     missing = []
-    if (target.conf_appl_compatibility_fingerprint_required
-            and conf_appl_compatibility_fingerprint == 0):
+    if need_conf and not conf_appl:
         missing.append("--conf-appl-fingerprint")
-    if (target.fgbl_appl_compatibility_fingerprint_required
-            and fgbl_appl_compatibility_fingerprint == 0):
+    if need_fgbl and not fgbl_appl:
         missing.append("--fgbl-appl-fingerprint")
     if missing:
         known = ", ".join(sorted(COMPATIBILITY_FINGERPRINT_PRESETS))
@@ -716,10 +677,17 @@ def resolve_descriptor_fingerprints(
             f"{target.code} needs {', '.join(missing)}. "
             f"Use --fingerprint-preset (one of {known}) or pass explicit "
             "compatibility fingerprints.")
-    return (conf_appl_compatibility_fingerprint,
-            fgbl_appl_compatibility_fingerprint,
-            fg_security_fingerprint)
 
+    if security is None and transport is not None:
+        security = device_skf
+        if security is None:
+            security = fetch_fg_security_fingerprint(transport)
+        if security is None:
+            raise SystemExit(
+                "could not resolve the device FG security fingerprint; "
+                "pass --fg-security-fingerprint explicitly")
+        print(f"[auto] using FG security fingerprint 0x{security:08X} in descriptor")
+    return conf_appl, fgbl_appl, security or 0
 
 
 def build_primary_header(*, fmt: bytes, component: str) -> bytes:
@@ -777,14 +745,20 @@ def build_0005(target: TargetRegion, payload: bytes,
     return primary + descriptor + rest
 
 
-def target_for_container(info: dict) -> TargetRegion | None:
-    """Return the target named by a 0005 container descriptor."""
-    if info["format"] == FORMAT_0005:
-        return TARGETS.get(info.get("code"))
-    return None
+def target_for_container(info: dict, *, base=None, layout=AS11_LAYOUT) -> TargetRegion | None:
+    """Resolve the OTA target against the incoming or retained flash layout."""
+    target = TARGETS.get(info.get("code"))
+    if info["format"] != FORMAT_0005 or target is None:
+        return None
+    if "FGBL" in target.blocks:
+        layout = info.get("layout", layout)
+    elif base is not None and as11_has_fgbl(base):
+        _, layout = as11_layout_for_image(base)
+    return replace(target, layout=layout)
 
 
-def inspect_container(data: bytes) -> dict:
+def parse_container(data: bytes) -> dict:
+    """Decode the OTA header and segment table, including their stored and computed CRCs."""
     if len(data) < PRIMARY_SIZE:
         raise ValueError(f"file too short for OTA container: {len(data)} bytes")
     primary   = data[:PRIMARY_SIZE]
@@ -837,23 +811,30 @@ def inspect_container(data: bytes) -> dict:
         "descriptor_crc_ok":  act_desc_crc == exp_desc_crc,
     })
     info.update(seg_info)
-    if (seg_info["segment_count"] == 1
-            and seg_info["segment_table_ok"]
-            and seg_info["segment_data_len_ok"]):
-        seg = seg_info["segments"][0]
-        info["target_payload_offset"] = seg["data_offset"]
-        info["target_payload_size"] = seg["length"]
+    return info
 
-    # HW-region CRC check inside the target image bytes, not the 0005
-    # segment table that precedes them.
+
+def container_payload(data: bytes, info: dict) -> CheckedPayload:
+    if info["component"] != DEFAULT_COMPONENT_0005:
+        raise ValueError(f"unsupported OTA component {info['component']!r}")
     target = target_for_container(info)
-    target_slice = target_payload_slice(info)
-    if target is not None and target_slice is not None:
-        off, size = target_slice
-        payload = data[off:off + size]
-        info["hw_crc_results"] = verify_payload_crcs(payload, target)
-    else:
-        info["hw_crc_results"] = []
+    if target is None:
+        raise ValueError(f"unknown OTA target {info['code']!r}")
+    if not info["segment_table_ok"] or not info["segment_data_len_ok"]:
+        raise ValueError("cannot verify incomplete OTA segments")
+    return check_payload(extract_firmware(data, info, target), target)
+
+
+def inspect_container(data: bytes) -> dict:
+    """Include diagnostic checks where the container can be reconstructed."""
+    info = parse_container(data)
+    if info["segment_table_ok"] and info["segment_data_len_ok"]:
+        try:
+            checked = container_payload(data, info)
+            info["checks"] = checked.checks
+            info["layout"] = checked.target.layout
+        except (ValueError, ImageError) as exc:
+            info["check_error"] = str(exc)
     return info
 
 
@@ -892,13 +873,10 @@ def print_info(info: dict, path: str | None = None) -> None:
               f"({'ok' if info['descriptor_crc_ok'] else 'MISMATCH, desc says 0x'+format(info['expected_desc_crc'],'08X')})")
         print(f"Desc CRC span: primary[0:0x58] + descriptor[0:0x4c]")
 
-    hw = info.get("hw_crc_results") or []
-    if hw:
-        print(f"HW region CRC16-CCITT ({len(hw)} region(s) in payload):")
-        for (name, stored, computed, ok) in hw:
-            tag = "ok" if ok else "MISMATCH"
-            print(f"  {name}: stored=0x{stored:04X} computed=0x{computed:04X} {tag}")
-
+    for name, result in info.get("checks", {}).items():
+        print(f"  {name}: {result}")
+    if "check_error" in info:
+        print(f"Verification unavailable: {info['check_error']}")
 
 
 BLOCK_ATTEMPTS = 3  # per-UpgradeDataBlock retry budget
@@ -1306,12 +1284,8 @@ def phase_apply(t: Transport, *,
     raise ValueError(f"phase_apply called with mode={mode!r}; caller bug")
 
 
-def run_upload(t: Transport, abc: bytes, *,
-               apply_mode: ApplyMode,
-               reset_settings: bool,
-               key: bytes,
-               verify_timeout: float) -> int:
-
+def transfer_container(t: Transport, abc: bytes, *, apply_mode: ApplyMode,
+                       reset_settings: bool, key: bytes, verify_timeout: float) -> int:
     total = len(abc)
     file_hash_bytes = hashlib.sha256(abc).digest()
     file_hash = file_hash_bytes.hex().upper()
@@ -1323,8 +1297,7 @@ def run_upload(t: Transport, abc: bytes, *,
     if apply_mode == APPLY_NONE:
         print()
         print("CheckUpgradeFile succeeded. Not committing.")
-        print("Use `apply FILE.abc` or `apply --hash HASH` once you're ready "
-              "to reboot.")
+        print("Use `apply FILE.abc` once you're ready to reboot.")
         return 0
 
     phase_apply(t,
@@ -1350,144 +1323,80 @@ def check_danger_ack(args, target: TargetRegion) -> None:
         f"pass {flag} to continue.")
 
 
-def bootloader_ids_compatible(device_id: str | None,
-                              image_id: str | None) -> bool:
-    """True when both IDs are known and map to the same AS11 flash layout.
-
-    An exact match passes; an unknown ID on either side does not.
-    """
-    if device_id is None or image_id is None:
-        return False
-    if device_id == image_id:
-        return True
-    layouts = resmed_image.AS11_LAYOUTS
-    device_layout = layouts.get(device_id)
-    image_layout = layouts.get(image_id)
-    return (device_layout is not None
-            and image_layout is not None
-            and device_layout == image_layout)
+def known_boot_id(identifier: str | None) -> str:
+    bid = (identifier or "").removeprefix("SW04601.00.")
+    if bid not in AS11_BOOTLOADERS:
+        raise SystemExit(f"cannot verify update for unknown device bootloader {identifier!r}")
+    return bid
 
 
-def verify_bootloader_against_device(t: Transport, target: TargetRegion,
-                                     payload: bytes, *, force: bool) -> None:
-    """Abort an FGBL write when the device and image bootloaders differ.
-
-    Raises SystemExit on a layout mismatch unless `force` is set; skips when
-    the target has no FGBL or an identifier is unavailable.
-    """
-    if "FGBL" not in contained_region_codes(target):
-        return
-    image_id = resmed_image.as11_boot_id(payload)
-    if image_id is None:
-        log.warning("no bootloader identifier found in the image; "
-                    "skipping device bootloader layout check")
-        return
-    device_id = fetch_firmware_identifier(t, "BootloaderIdentifier")
-    if device_id is None:
-        log.warning("device did not report BootloaderIdentifier; "
-                    "skipping bootloader layout check")
-        return
-    if bootloader_ids_compatible(device_id, image_id):
-        if device_id != image_id:
-            print(f"[check] device bootloader {device_id} and image "
-                  f"bootloader {image_id} share a flash layout")
-        return
-    detail = (f"bootloader layout mismatch: device runs {device_id}, image "
-              f"has {image_id}; writing it could leave the device CONF and "
-              f"APPL at the wrong offsets")
-    if force:
-        log.warning("%s; continuing because --force is set", detail)
-        return
-    raise SystemExit(f"{detail}. Pass --force to flash anyway.")
+def require_integrity(checks: dict[str, Air11Integrity], *, force: bool, label: str,
+                      building: bool = False) -> None:
+    """File builds may retain a bad CRC. Device writes follow the resulting bootloader's policy."""
+    for name, result in checks.items():
+        boot = AS11_BOOTLOADERS.get(result.boot_id)
+        allow_bad_crc = force and (building or boot is None or boot.allow_crc_override)
+        if error := as11_integrity_error(name, result, allow_crc_mismatch=allow_bad_crc):
+            raise SystemExit(f"{label}: {error}")
 
 
-def check_and_maybe_fix_hw_crcs(payload: bytes, target: TargetRegion,
-                                *, fix: bool, force: bool,
-                                label: str = "input image") -> bytes:
-    """Verify CRC16-CCITT footers on HW regions inside `payload`
-    Returns the payload (possibly patched if `fix=True`)
-    Raises SystemExit on mismatch when neither fix nor force is set
-    """
-    crc_results = verify_payload_crcs(payload, target)
-    if not crc_results:
-        log.info("no HW CRC region fits inside this payload; skipping check")
-        return payload
-
-    print(f"CRC16-CCITT check ({len(crc_results)} region(s) in payload):")
-    for (name, stored, computed, ok) in crc_results:
-        tag = "ok" if ok else "MISMATCH"
-        print(f"  {name}: stored=0x{stored:04X} computed=0x{computed:04X} {tag}")
-
-    if all(ok for (_, _, _, ok) in crc_results):
-        return payload
-
-    if fix:
-        payload, fixed = fix_payload_crcs(payload, target)
-        for (name, new_crc) in fixed:
-            print(f"  fixed {name} CRC -> 0x{new_crc:04X}")
-        return payload
-    if force:
-        return payload
-    raise SystemExit(
-        f"CRC mismatch in {label}. Use `build` or `flash --fix-crc` to "
-        f"repair the image, or --force to proceed with the bad CRCs as-is.")
+def verify_device_payload(bid: str, checked: CheckedPayload, *, force: bool, skf: int | None = None) -> None:
+    target = checked.target
+    boot = AS11_BOOTLOADERS[bid]
+    if "FGBL" in target.blocks:
+        image_id = checked.checks["FGBL"].boot_id
+        if target.layout != boot.layout:
+            raise SystemExit(f"flash layout mismatch: device runs {bid}, image has {image_id}")
+        if bid != image_id:
+            log.warning("replacing FGBL %s with %s", bid, image_id)
+        if target.code == "FGBL":
+            incoming = AS11_BOOTLOADERS[image_id]
+            installed = [name for name in AS11_APCX_BLOCKS if name in incoming.signed_blocks]
+            if installed:
+                log.warning("FGBL %s requires signed %s. The installed blocks cannot be verified "
+                            "from an FGBL-only image.", image_id, " and ".join(installed))
+    elif any(target.layout[name] != boot.layout[name] for name in target.blocks):
+        raise SystemExit(f"{target.code}: flash layout mismatch for device bootloader {bid}")
+    require_integrity(checked.checks_for_device(bid, skf), force=force, label=target.code)
 
 
-def _build_container(args, *,
-                     target: TargetRegion | None = None,
-                     detected_fingerprints: dict[str, int] | None = None
-                     ) -> tuple[bytes, TargetRegion, bytes]:
-    """Assemble the .abc container"""
+def verify_device_update(t: Transport, checked: CheckedPayload, *, force: bool = False) -> tuple[str, int | None]:
+    identifier = fetch_firmware_identifier(t, "BootloaderIdentifier")
+    bid = known_boot_id(identifier)
+    boot = AS11_BOOTLOADERS[bid]
+    target = checked.target
+    skf = None
+    if "FGBL" in target.blocks:
+        if not boot.accepts_fgbl_ota0005:
+            raise SystemExit(f"FGBL {bid} does not accept {target.code} in OTA!0005")
+    elif any(name in boot.signed_blocks for name in target.blocks):
+        skf = fetch_fg_security_fingerprint(t, for_descriptor=False)
+    verify_device_payload(bid, checked, force=force, skf=skf)
+    return identifier, skf
 
-    if target is None:
-        target = resolve_target_from_args(args)
-    payload = load_payload(args, target)
-    payload = check_and_maybe_fix_hw_crcs(
-        payload, target,
-        fix=getattr(args, "fix_crc", False),
-        force=getattr(args, "force", False))
 
-    (conf_appl_compatibility_fingerprint,
-     fgbl_appl_compatibility_fingerprint,
-     fg_security_fingerprint) = resolve_descriptor_fingerprints(
-         args, target, detected_fingerprints=detected_fingerprints)
-    abc = build_0005(
-        target, payload,
-        conf_appl_compatibility_fingerprint=conf_appl_compatibility_fingerprint,
-        fgbl_appl_compatibility_fingerprint=fgbl_appl_compatibility_fingerprint,
-        fg_security_fingerprint=fg_security_fingerprint,
+def prepare_payload(args, target: TargetRegion) -> CheckedPayload:
+    target, payload = load_payload(args, target)
+    checked = check_payload(payload, target, fix_crc=args.fix_crc)
+    for name, result in checked.checks.items():
+        print(f"  {name}: {result}")
+    require_integrity(checked.checks, force=args.force, label="input image", building=args.cmd == "build")
+    return checked
+
+
+def _build_container(args, checked: CheckedPayload, *, transport: Transport | None = None,
+                     device_id: str | None = None, device_skf: int | None = None) -> bytes | None:
+    fingerprints = resolve_descriptor_fingerprints(
+        args, checked.target, transport=transport, device_id=device_id, device_skf=device_skf)
+    if fingerprints is None:
+        return None
+    conf_appl, fgbl_appl, security = fingerprints
+    return build_0005(
+        checked.target, checked.data,
+        conf_appl_compatibility_fingerprint=conf_appl,
+        fgbl_appl_compatibility_fingerprint=fgbl_appl,
+        fg_security_fingerprint=security,
     )
-    return abc, target, FORMAT_0005
-
-
-def build_container_with_live_defaults(args, t: Transport,
-                                       target: TargetRegion
-                                       ) -> tuple[bytes, TargetRegion, bytes]:
-    need_detect = (args.fingerprint_preset == "auto"
-                   and _auto_preset_needed(args, target))
-    fg_security_fetch_needed = args.fg_security_fingerprint is None
-
-    detected_fingerprints = None
-    if need_detect:
-        detected_fingerprints = detect_compatibility_fingerprints(t, target)
-
-    if fg_security_fetch_needed:
-        print("[auto] querying device _SBA and _SKF...")
-        fingerprint = fetch_fg_security_fingerprint(t)
-        if fingerprint is None:
-            raise SystemExit(
-                "could not resolve the device FG security fingerprint; "
-                "pass --fg-security-fingerprint explicitly")
-        print("[auto] using FG security fingerprint "
-              f"0x{fingerprint:08X} in descriptor")
-        args.fg_security_fingerprint = f"0x{fingerprint:08X}"
-
-    abc, target, fmt = _build_container(
-        args, target=target, detected_fingerprints=detected_fingerprints)
-    print(f"Built {fmt.decode('ascii')} container for {target.code}  "
-          f"({target.flash_start:#010x}..{target.flash_end:#010x}, "
-          f"{len(abc)} bytes)")
-    return abc, target, fmt
 
 
 def cmd_targets(_args) -> int:
@@ -1509,17 +1418,6 @@ def cmd_targets(_args) -> int:
     return 0
 
 
-def _prepare_service_flash(args) -> tuple[TargetRegion, bytes]:
-    target = resolve_target_from_args(args)
-    check_danger_ack(args, target)
-    payload = load_payload(args, target)
-    payload = check_and_maybe_fix_hw_crcs(
-        payload, target,
-        fix=args.fix_crc,
-        force=args.force,
-        label="firmware image",
-    )
-    return target, payload
 
 
 def _connect_service_or_enter(args, *, entry_timeout: float):
@@ -1544,7 +1442,9 @@ def _connect_service_or_enter(args, *, entry_timeout: float):
 def cmd_service(args) -> int:
     service_flash = None
     if args.service_cmd == "flash":
-        service_flash = _prepare_service_flash(args)
+        target = resolve_target_from_args(args)
+        check_danger_ack(args, target)
+        service_flash = prepare_payload(args, target)
 
     if args.service_cmd in ("enter", "flash") or getattr(args, "enter", False):
         entry_timeout = args.timeout if args.service_cmd == "enter" else 30.0
@@ -1565,13 +1465,15 @@ def cmd_service(args) -> int:
         if args.service_cmd == "flash":
             from as11_service import MAX_WRITE_DATA
 
-            target_region, payload = service_flash
+            target_region = service_flash.target
+            bid = known_boot_id(client.info(timeout=args.timeout).fgbl_build_id)
+            verify_device_payload(bid, service_flash, force=args.force)
             (service_target, _target_name, target_start, target_size,
              erase_size, program_size) = _service_storage("flash")
             _service_write(
                 client, service_target, target_region.code,
                 target_region.flash_start, target_region.size,
-                payload,
+                service_flash.data,
                 target_start=target_start,
                 target_size=target_size,
                 erase_size=erase_size,
@@ -1826,57 +1728,62 @@ def _service_write(client, target: int, target_name: str,
 
 
 def cmd_build(args) -> int:
-    # auto-detect is a runtime (device-query) concept and doesn't apply to
-    # offline builds. Error early if the target actually needs a preset.
-    tgt = resolve_target_from_args(args)
-    if args.fingerprint_preset == "auto" and _auto_preset_needed(args, tgt):
-        known = "/".join(sorted(COMPATIBILITY_FINGERPRINT_PRESETS))
-        raise SystemExit(
-            f"{tgt.code} needs compatibility fingerprints, and `build` "
-            f"can't query a device. Pass --fingerprint-preset {known} or explicit "
-            "compatibility fingerprints, or use `flash` for auto-detection.")
-    abc, target, fmt = _build_container(args, target=tgt)
+    target = resolve_target_from_args(args)
+    checked = prepare_payload(args, target)
+    abc = _build_container(args, checked)
     out = Path(args.output)
     out.write_bytes(abc)
-    print(f"Wrote {out} ({len(abc)} bytes, format {fmt.decode('ascii')}, "
+    print(f"Wrote {out} ({len(abc)} bytes, format {FORMAT_0005.decode('ascii')}, "
           f"target {target.code})")
-    print_info(inspect_container(abc))
+    print_info(parse_container(abc))
     return 0
 
 
 def cmd_info(args) -> int:
-    _data, info = read_container(args.file)
+    try:
+        info = inspect_container(read_file(args.file))
+    except ValueError as exc:
+        raise SystemExit(f"{args.file}: {exc}") from exc
     print_info(info, path=args.file)
     return 0
 
 
-def extract_firmware(data: bytes, info: dict, block: TargetRegion, base: bytes | None = None) -> bytes:
-    """Place OTA segments at their flash addresses, with erased gaps in the target."""
-    target = target_for_container(info)
-    if info['component'] != DEFAULT_COMPONENT_0005 or target is None:
-        raise ValueError('firmware extraction requires a known PacificFG target; use --segment for raw data')
+def reconstruct_image(data: bytes, info: dict, block: TargetRegion, base: bytes | None = None):
+    """Place available segments in flash, retaining the FGBL needed to interpret the requested block."""
     if base is not None and len(base) != FULL_FLASH_SIZE:
         raise ValueError('--base must be a complete 2 MiB internal-flash image')
+    target = target_for_container(info, base=base, layout=block.layout)
+    if info['component'] != DEFAULT_COMPONENT_0005 or target is None:
+        raise ValueError('firmware extraction requires a known PacificFG target; use --segment for raw data')
     image = bytearray(base) if base is not None else bytearray(b'\xff' * FULL_FLASH_SIZE)
-    # Base bytes belong only to blocks absent from this update. Keeping old
-    # bytes in sparse OTA gaps would produce a different target image.
+    # A base supplies only the blocks outside the target. Gaps in the OTA stay erased.
     start = target.full_image_offset
     image[start:start + target.size] = b'\xff' * target.size
+    end = min(len(data), info['container_size'])
+    missing = []
     for seg in info['segments']:
         if not target.flash_start <= seg['flash_start'] <= seg['flash_end'] <= target.flash_end:
             raise ValueError(f"segment {seg['index']} is outside {target.code}")
-        # A segment can span CONF and APPL. Only bytes inside the requested
-        # block are needed, even when the rest of that segment is missing.
-        first = max(seg['flash_start'], block.flash_start)
-        last = min(seg['flash_end'], block.flash_end)
-        if first >= last:
-            continue
-        start = first - FLASH_BASE
-        offset = seg['data_offset'] + first - seg['flash_start']
-        length = last - first
-        if offset + length > min(len(data), info['container_size']):
-            raise ValueError(f"cannot extract {block.code}: missing data in segment {seg['index']}")
+        start = seg['flash_start'] - FLASH_BASE
+        offset = seg['data_offset']
+        length = min(seg['length'], max(0, end - offset))
         image[start:start + length] = data[offset:offset + length]
+        if length < seg['length']:
+            missing.append((seg['index'], seg['flash_start'] + length, seg['flash_end']))
+
+    if "FGBL" in target.blocks:
+        boot = AS11_BOOTLOADERS.get(as11_boot_id(image))
+        if boot:
+            target = replace(target, layout=boot.layout)
+    block = replace(block, layout=target.layout)
+    for index, first, last in missing:
+        if first < block.flash_end and last > block.flash_start:
+            raise ValueError(f"cannot extract {block.code}: missing data in segment {index}")
+    return image, target, block
+
+
+def extract_firmware(data: bytes, info: dict, block: TargetRegion, base: bytes | None = None) -> bytes:
+    image, _, block = reconstruct_image(data, info, block, base)
     start = block.full_image_offset
     return bytes(image[start:start + block.size])
 
@@ -1910,18 +1817,25 @@ def cmd_extract(args) -> int:
         block = resolve_block(args.block or 'full')
         base = Path(args.base).read_bytes() if args.base else None
         try:
-            payload = extract_firmware(data, info, block, base)
+            image, target, block = reconstruct_image(data, info, block, base)
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
+        start = block.full_image_offset
+        payload = bytes(image[start:start + block.size])
         label = f'{block.code}, 0x{block.flash_start:08X}..0x{block.flash_end:08X}'
         print('OTA gaps: filled with 0xFF')
         print(f"Outside {info['code']}: " + (f'kept from {args.base}' if args.base else 'filled with 0xFF'))
-        target = target_for_container(info)
-        for name, stored, computed, ok in verify_payload_crcs(payload, block):
-            if base is None and not (target.flash_start <= TARGETS[name].flash_start < target.flash_end):
+        bid = as11_boot_id(image)
+        verifier = Air11Verifier(bid, fgbl=image, layout=block.layout)
+        for name, off, size in regions_in_payload(block):
+            if base is None and name not in target.blocks:
                 print(f'  {name}: absent from OTA, filled with 0xFF')
                 continue
-            print(f"  {name} CRC: {'ok' if ok else 'MISMATCH'} (stored 0x{stored:04X}, computed 0x{computed:04X})")
+            if name == "FGBL" and not as11_has_fgbl(payload):
+                print("  FGBL: unavailable")
+                continue
+            result = verifier.check(name, payload[off:off + size])
+            print(f"  {name}: {result}")
     write_output(args.output, payload, overwrite=args.overwrite)
     print(f'Wrote {args.output} ({len(payload)} bytes; {label})')
     if info['trailing_size']:
@@ -1930,17 +1844,15 @@ def cmd_extract(args) -> int:
 
 
 def read_container(path: str) -> tuple[bytes, dict]:
+    data = read_file(path)
     try:
-        data = Path(path).read_bytes()
-    except OSError as exc:
-        raise SystemExit(f"{path}: {exc}") from exc
-    try:
-        return data, inspect_container(data)
+        return data, parse_container(data)
     except ValueError as exc:
         raise SystemExit(f"{path}: {exc}") from exc
 
 
-def detect_compatibility_fingerprints(t: Transport, target: TargetRegion) -> dict[str, int]:
+def detect_compatibility_fingerprints(t: Transport, target: TargetRegion,
+                                      device_id: str | None) -> dict[str, int]:
     """Use the APPL preset, or a known BID for bootloader-only updates."""
     print("[auto] querying device firmware version...")
     detected = normalize_version(fetch_firmware_identifier(t, "ApplicationIdentifier"))
@@ -1949,14 +1861,12 @@ def detect_compatibility_fingerprints(t: Transport, target: TargetRegion) -> dic
         return COMPATIBILITY_FINGERPRINT_PRESETS[detected]
 
     if target.code == "FGBL":
-        print("[auto] no matching application preset; querying BootloaderIdentifier...")
-        bid = fetch_firmware_identifier(t, "BootloaderIdentifier")
-        fingerprint = AS11_OTA_FGBL_COMPATIBILITY_FINGERPRINTS.get(bid)
+        fingerprint = AS11_OTA_FGBL_COMPATIBILITY_FINGERPRINTS.get(device_id)
         if fingerprint is None:
             raise SystemExit(
                 f"no FGBL/APPL fingerprint for application {detected!r} "
-                f"or bootloader {bid!r}; pass --fgbl-appl-fingerprint explicitly")
-        print(f"[auto] bootloader {bid}; using FGBL/APPL fingerprint 0x{fingerprint:08X}")
+                f"or bootloader {device_id!r}; pass --fgbl-appl-fingerprint explicitly")
+        print(f"[auto] bootloader {device_id}; using FGBL/APPL fingerprint 0x{fingerprint:08X}")
         return {"fgbl_appl_compatibility_fingerprint": fingerprint}
 
     if detected is None:
@@ -1971,13 +1881,8 @@ def detect_compatibility_fingerprints(t: Transport, target: TargetRegion) -> dic
         "docs/as11/ota_protocol.md.")
 
 
-def _upload_kwargs_from_args(args, *,
-                             apply_mode: ApplyMode | None = None,
-                             default_apply_mode: ApplyMode = APPLY_NONE
-                             ) -> dict:
-    """Build the keyword args to run_upload() from parsed CLI args."""
-    if apply_mode is None:
-        apply_mode = resolve_apply_mode(args, default=default_apply_mode)
+def _upload_kwargs_from_args(args, *, apply_mode: ApplyMode) -> dict:
+    """Build the keyword arguments for transfer_container()."""
     if apply_mode == APPLY_AUTHENTICATED:
         key = parse_key(getattr(args, "key", None),
                         getattr(args, "key_file", None),
@@ -2000,23 +1905,21 @@ def parse_sha256_arg(value: str, option: str) -> tuple[str, bytes]:
     return clean.upper(), raw
 
 
-def apply_hash_from_args(args) -> tuple[str, bytes]:
+def apply_input(args) -> tuple[str, bytes, CheckedPayload | None]:
     has_abc_file = bool(getattr(args, "file", None))
     has_hash = bool(getattr(args, "hash", None))
     if has_abc_file == has_hash:
         raise SystemExit("pass either an .abc file or --hash")
     if has_hash:
-        return parse_sha256_arg(args.hash, "--hash")
+        return (*parse_sha256_arg(args.hash, "--hash"), None)
 
-    data, _info = read_container(args.file)
+    data, info = read_container(args.file)
+    checked = validate_container(data, info, args.file, force=False)
     digest = hashlib.sha256(data).digest()
-    return digest.hex().upper(), digest
+    return digest.hex().upper(), digest, checked
 
 
-def _apply_kwargs_from_args(args, *,
-                            apply_mode: ApplyMode | None = None) -> dict:
-    if apply_mode is None:
-        apply_mode = resolved_apply_mode_for_command(args)
+def _apply_kwargs_from_args(args, *, apply_mode: ApplyMode) -> dict:
     authentication = None
     if apply_mode == APPLY_AUTHENTICATED:
         if getattr(args, "authentication", None):
@@ -2042,12 +1945,14 @@ def _apply_kwargs_from_args(args, *,
 
 
 def cmd_apply(args) -> int:
-    file_hash, file_hash_bytes = apply_hash_from_args(args)
+    file_hash, file_hash_bytes, checked = apply_input(args)
     apply_mode = resolved_apply_mode_for_command(args)
     kwargs = _apply_kwargs_from_args(args, apply_mode=apply_mode)
 
     t = build_transport_for_flash(args)
     with t:
+        if checked is not None:
+            verify_device_update(t, checked)
         phase_apply(t,
                     file_hash=file_hash,
                     file_hash_bytes=file_hash_bytes,
@@ -2055,132 +1960,107 @@ def cmd_apply(args) -> int:
     return 0
 
 
-def cmd_upload(args) -> int:
-    resolve_apply_mode(args)
-
-    abc, info = read_container(args.file)
-    path = args.file
-
+def validate_container(data: bytes, info: dict, path: str, *, force: bool) -> CheckedPayload:
+    """Check a local OTA file before opening a transport."""
     if not info["magic_ok"]:
-        raise SystemExit(f"{path}: bad magic {info['magic']!r}, "
-                         f"expected {MAGIC!r}")
-    def _soft(msg: str) -> None:
-        if args.force:
-            log.warning("ignoring: %s (--force)", msg)
-        else:
-            raise SystemExit(
-                f"{path}: {msg} (pass --force to upload anyway)")
+        raise SystemExit(f"{path}: bad magic {info['magic']!r}, expected {MAGIC!r}")
+    if info["file_size"] < info["container_size"]:
+        raise SystemExit(f"{path}: incomplete OTA container, missing {info['container_size'] - info['file_size']} bytes")
+    try:
+        checked = container_payload(data, info)
+    except (ValueError, ImageError) as exc:
+        raise SystemExit(f"{path}: {exc}") from exc
 
-    if info["component"] != DEFAULT_COMPONENT_0005:
-        _soft(f"unknown component string {info['component']!r}; "
-              f"expected {DEFAULT_COMPONENT_0005!r}")
+    def warn_or_fail(message: str) -> None:
+        if not force:
+            raise SystemExit(f"{path}: {message} (use --force to treat this check as a warning)")
+        log.warning("ignoring: %s (--force)", message)
 
-    if info.get("code") not in TARGETS:
-        _soft(f"0005 descriptor code {info.get('code')!r} not in "
-              f"TARGETS ({sorted(TARGETS)})")
-    if info.get("marker") != 1:
-        _soft(f"0005 descriptor marker={info.get('marker')} "
-              f"(verifier requires 1)")
-    if not 1 <= info.get("segment_count", 0) <= 0xFF:
-        _soft(f"0005 descriptor segment_count={info.get('segment_count')} "
-              f"(bootloader requires 1..255)")
-    if not info.get("segment_table_ok", False):
-        _soft("0005 segment table is missing or truncated")
-    if not info.get("segment_data_len_ok", False):
-        _soft("0005 segment data length doesn't match the descriptor segment table")
+    if info["marker"] != 1:
+        warn_or_fail(f"0005 descriptor marker={info['marker']} (verifier requires 1)")
+    if info["segment_data_size"] != checked.target.size:
+        warn_or_fail(f"0005 segment data totals {info['segment_data_size']} bytes, "
+                     f"but {checked.target.code} target size is {checked.target.size} bytes")
+    if not info["payload_len_ok"]:
+        warn_or_fail("descriptor rest length field doesn't match actual payload size")
+    if not info["payload_crc_ok"]:
+        warn_or_fail("descriptor rest CRC mismatch")
+    if not info["descriptor_crc_ok"]:
+        warn_or_fail("descriptor CRC mismatch")
+    require_integrity(checked.checks, force=force, label=path)
+    return checked
 
-    target = target_for_container(info)
-    if target is not None and info.get("segments"):
-        total = 0
-        for seg in info["segments"]:
-            total += seg["length"]
-            if seg["flash_start"] < target.flash_start:
-                _soft(f"segment {seg['index']} starts before "
-                      f"{target.code}: 0x{seg['flash_start']:08X}")
-            if seg["flash_end"] > target.flash_end:
-                _soft(f"segment {seg['index']} ends after "
-                      f"{target.code}: 0x{seg['flash_end']:08X}")
-        if total != target.size:
-            _soft(f"0005 segment data totals {total} bytes, "
-                  f"but {target.code} target size is {target.size} bytes")
 
-    if not info.get("payload_len_ok", True):
-        _soft("descriptor rest length field doesn't match actual payload size")
-    if not info.get("payload_crc_ok", True):
-        _soft("descriptor rest CRC mismatch")
-    if not info.get("descriptor_crc_ok", True):
-        _soft("descriptor CRC mismatch")
-
-    # HW-region CRC check inside the target image bytes.
-    target_slice = target_payload_slice(info)
-    if target_slice is not None:
-        off, size = target_slice
-        payload = abc[off:off + size]
+def report_dry_run(checked: CheckedPayload) -> None:
+    print("dry-run: device not contacted")
+    if "FGBL" in checked.checks:
+        print("Device checks pending: installed bootloader ID, flash layout and support for bootloader updates in OTA!0005.")
+        if checked.target.code == "FGBL":
+            print("The installed CONF and APPL are unavailable for verification.")
     else:
-        payload = None
+        print("Device checks pending: installed bootloader ID, flash layout and required signing key (SKF).")
+        if any(result.crc and not result.crc[2] for result in checked.checks.values()):
+            print("The installed bootloader determines whether --force can accept the CRC16 mismatch.")
 
-    if target is not None and payload is not None:
-        check_and_maybe_fix_hw_crcs(
-            payload, target,
-            fix=False, force=args.force,
-            label=f"{args.file} target image")
 
-    if args.dry_run:
-        print("dry-run: validated container, not contacting device")
-        print_info(inspect_container(abc), path=args.file)
-        return 0
+def report_flash_container(args, target: TargetRegion, abc: bytes) -> None:
+    print(f"Built {FORMAT_0005.decode('ascii')} container for {target.code}  "
+          f"({target.flash_start:#010x}..{target.flash_end:#010x}, "
+          f"{len(abc)} bytes)")
+    if args.save_abc:
+        Path(args.save_abc).write_bytes(abc)
+        print(f"Saved built container to {args.save_abc}")
 
-    upload_kwargs = _upload_kwargs_from_args(args)
 
+def run_upload(args, checked: CheckedPayload, *, apply_mode: ApplyMode, abc: bytes | None = None) -> int:
+    upload_kwargs = _upload_kwargs_from_args(args, apply_mode=apply_mode)
     t = build_transport_for_flash(args)
     try:
-        return run_upload(t, abc, **upload_kwargs)
+        device_id, skf = verify_device_update(t, checked, force=args.force)
+        if abc is None:
+            abc = _build_container(args, checked, transport=t, device_id=device_id, device_skf=skf)
+            report_flash_container(args, checked.target, abc)
+        return transfer_container(t, abc, **upload_kwargs)
     finally:
         t.close()
+
+
+def cmd_upload(args) -> int:
+    apply_mode = resolve_apply_mode(args)
+    abc, info = read_container(args.file)
+    checked = validate_container(abc, info, args.file, force=args.force)
+    if args.dry_run:
+        print_info({**info, "checks": checked.checks}, path=args.file)
+        report_dry_run(checked)
+        return 0
+
+    for name, result in checked.checks.items():
+        if result.signature_errors or (result.crc and not result.crc[2]):
+            log.warning("%s: %s", name, result)
+    return run_upload(args, checked, apply_mode=apply_mode, abc=abc)
 
 
 def cmd_flash(args) -> int:
     target = resolve_target_from_args(args)
     check_danger_ack(args, target)
-
-    if args.dry_run:
-        # dry-run can't query the device, so auto-detect isn't possible.
-        if (args.fingerprint_preset == "auto"
-                and _auto_preset_needed(args, target)):
-            known = "/".join(sorted(COMPATIBILITY_FINGERPRINT_PRESETS))
-            raise SystemExit(
-                f"--dry-run can't query the device. For auto-detect, remove "
-                f"--dry-run, or pass --fingerprint-preset {known} or explicit "
-                "compatibility fingerprints.")
-        abc, _, fmt = _build_container(args, target=target)
-        print(f"Built {fmt.decode('ascii')} container for {target.code}  "
-              f"({target.flash_start:#010x}..{target.flash_end:#010x}, "
-              f"{len(abc)} bytes)")
-        if args.save_abc:
-            Path(args.save_abc).write_bytes(abc)
-            print(f"Saved built container to {args.save_abc}")
-        print("dry-run: not contacting device")
-        print_info(inspect_container(abc))
-        return 0
-
-    # Live flash path: connect, maybe detect version, build, upload.
+    checked = prepare_payload(args, target)
     apply_mode = resolved_apply_mode_for_command(args)
-    upload_kwargs = _upload_kwargs_from_args(args, apply_mode=apply_mode)
+    if not args.dry_run:
+        return run_upload(args, checked, apply_mode=apply_mode)
 
-    t = build_transport_for_flash(args)
-    try:
-        if "FGBL" in contained_region_codes(target):
-            verify_bootloader_against_device(
-                t, target, load_payload(args, target), force=args.force)
-        abc, _, _ = build_container_with_live_defaults(args, t, target)
-        if args.save_abc:
-            Path(args.save_abc).write_bytes(abc)
-            print(f"Saved built container to {args.save_abc}")
-
-        return run_upload(t, abc, **upload_kwargs)
-    finally:
-        t.close()
-
+    abc = _build_container(args, checked)
+    if abc is None:
+        print(f"Checked {target.code} input. Building the container needs device compatibility "
+              "fingerprints or an explicit --fingerprint-preset.")
+    else:
+        if args.fg_security_fingerprint is None:
+            print("Using 0 for the FG security fingerprint offline. Flashing reads it from the device.")
+        report_flash_container(args, checked.target, abc)
+        print_info(parse_container(abc))
+    report_dry_run(checked)
+    if abc is None and args.save_abc:
+        raise SystemExit("cannot save an .abc without compatibility fingerprints")
+    return 0
 
 
 def _add_input_args(p: argparse.ArgumentParser) -> None:
@@ -2192,7 +2072,7 @@ def _add_input_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--appl", metavar="PATH",
                    help="APPL source: raw region or full 2 MiB image")
     p.add_argument("-f", "--full", metavar="PATH",
-                   help="complete 2 MiB internal image")
+                   help="complete 2 MiB internal image or raw 1920 KiB APCX")
 
 
 def _add_build_args(p: argparse.ArgumentParser) -> None:
@@ -2206,13 +2086,13 @@ def _add_build_args(p: argparse.ArgumentParser) -> None:
                         "preset (default: auto). With `auto`, `flash` queries "
                         "the device's ApplicationIdentifier and matches it to "
                         "the preset table; `build` requires an explicit version.")
-    p.add_argument("--conf-appl-fingerprint",
+    p.add_argument("--conf-appl-fingerprint", type=parse_u32,
                    dest="conf_appl_compatibility_fingerprint", metavar="U32",
                    help="override the CONF/APPL compatibility fingerprint")
-    p.add_argument("--fgbl-appl-fingerprint",
+    p.add_argument("--fgbl-appl-fingerprint", type=parse_u32,
                    dest="fgbl_appl_compatibility_fingerprint", metavar="U32",
                    help="override the FGBL/APPL compatibility fingerprint")
-    p.add_argument("--fg-security-fingerprint", default=None, metavar="U32",
+    p.add_argument("--fg-security-fingerprint", type=parse_u32, default=None, metavar="U32",
                    help="override the FG security fingerprint normally "
                         "resolved from _SBA and _SKF; offline build defaults "
                         "to 0")
@@ -2248,8 +2128,6 @@ def _add_upload_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--dry-run", action="store_true",
                    help="validate the container and print the plan; "
                         "do not contact the device")
-    p.add_argument("--force", action="store_true",
-                   help=_FORCE_HELP)
 
 
 def _add_apply_args(p: argparse.ArgumentParser) -> None:
@@ -2376,7 +2254,8 @@ def main(argv=None) -> int:
     p_b.add_argument("-o", "--output", required=True,
                      help="output .abc path")
     p_b.add_argument("--force", action="store_true",
-                     help=_FORCE_HELP)
+                     help="build the .abc file despite a block CRC16 mismatch. "
+                          "Use --fix-crc to recalculate block checksums.")
     p_b.set_defaults(func=cmd_build)
 
     # info
@@ -2403,6 +2282,9 @@ def main(argv=None) -> int:
     _add_device_args(p_u, show_help=False)
     p_u.add_argument("file", help=".abc file to upload")
     _add_upload_args(p_u)
+    p_u.add_argument("--force", action="store_true",
+                     help=_FORCE_FLASH_HELP + ". Also treat selected container errors, "
+                          "including CRC32 mismatches, as warnings.")
     p_u.set_defaults(func=cmd_upload)
 
     # apply only
@@ -2433,6 +2315,7 @@ def main(argv=None) -> int:
     p_f.add_argument("--save-abc", metavar="PATH",
                      help="also write the built .abc to this path")
     _add_upload_args(p_f)
+    p_f.add_argument("--force", action="store_true", help=_FORCE_FLASH_HELP)
     p_f.set_defaults(func=cmd_flash)
 
     # Bootloader service mode
@@ -2480,10 +2363,7 @@ def main(argv=None) -> int:
         help="recompute and patch CRC16-CCITT footers in memory before "
              "programming",
     )
-    p_s_flash.add_argument(
-        "--force", action="store_true",
-        help="override local image validation failures",
-    )
+    p_s_flash.add_argument("--force", action="store_true", help=_FORCE_FLASH_HELP)
 
     for command, selection_help in (
             ("read-flash", "optional REGION or absolute OFFSET LENGTH"),
@@ -2552,7 +2432,7 @@ if __name__ == "__main__":
     except TransportError as e:
         print(f"\ntransport error: {e}", file=sys.stderr)
         sys.exit(1)
-    except OSError as e:
+    except (OSError, ImageError) as e:
         print(f"\nerror: {e}", file=sys.stderr)
         sys.exit(1)
     except RuntimeError as e:
