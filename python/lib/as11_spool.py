@@ -431,6 +431,8 @@ SPOOL_LEGENDS: dict[str, dict] = {
             32: "RpcResponseInvalid",
         },
         "log_error_details": {
+            (10, 0): "InvalidAuthorization",
+            (10, 1): "HttpNonSuccessStatus",
             (20, 0): "FirmwareServerConnectWarn",
             (20, 1): "FirmwareServerBadResponseWarn",
         },
