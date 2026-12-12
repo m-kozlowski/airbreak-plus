@@ -365,14 +365,44 @@ class S11FirmwarePatches(CompiledPayloadMixin):
         """Record the current status of one enabled patch."""
         self.patch_outcomes[name] = outcome.status
 
+    def patch_integrity_check(self):
+        """Allow modified FGBL, CONF, and APPL to boot under FGBL 2.1."""
+        if not self.asf.has_fgbl:
+            return PatchOutcome.skip("FGBL unavailable in input image")
+        version = self._payload_version_key("FGBL")
+        version_data = AS11_FGBL_PATCH_VERSIONS.get(version)
+        if (version_data is None or self.asf.bid != version_data["bid"] or
+                "integrity_check" not in version_data):
+            return PatchOutcome.skip(f"integrity check bypass unavailable for bootloader {self.asf.bid}")
+        for address, before, after in version_data["integrity_check"]:
+            self.asf.patch_exact(address, before, after)
+        self.asf.boot_signatures_disabled = True
+        return PatchOutcome.ok()
+
+    def patch_ota_signature_check(self):
+        """Allow OTA 0006 without sig on FGBL 2.1."""
+        if not self.asf.has_fgbl:
+            return PatchOutcome.skip("FGBL unavailable in input image")
+        version = self._payload_version_key("FGBL")
+        version_data = AS11_FGBL_PATCH_VERSIONS.get(version)
+        if (version_data is None or self.asf.bid != version_data["bid"] or
+                "ota_signature_check" not in version_data):
+            return PatchOutcome.skip(f"Patch unavailable for bootloader {self.asf.bid}")
+        if not self.asf.boot_signatures_disabled:
+            raise ValueError("patch-ota-signature-check requires patch-integrity-check")
+        self.asf.patch_exact(*version_data["ota_signature_check"])
+        return PatchOutcome.ok()
+
     def patch_fgbl_service(self):
         """Add bootloader support for firmware dump and restore over CAN."""
         if not self.asf.has_fgbl:
             return PatchOutcome.skip("FGBL unavailable in input image")
         version = self._payload_version_key("FGBL")
         version_data = AS11_FGBL_PATCH_VERSIONS.get(version)
-        if version_data is None:
+        if version_data is None or self.asf.bid != version_data["bid"]:
             return PatchOutcome.skip(f"FGBL service unavailable for bootloader {self.asf.bid}")
+        if "integrity_check" in version_data and not self.asf.boot_signatures_disabled:
+            raise ValueError("FGBL 2.1 service requires patch-integrity-check")
         prepared = {}
         for role in ("gate", "extension"):
             name = "as11_fgbl_service_" + role
@@ -380,12 +410,14 @@ class S11FirmwarePatches(CompiledPayloadMixin):
             prepared[role] = self._validate_payload(name, data, region="FGBL")
         for payload in prepared.values():
             self._install_payload(payload)
-        for hook, role in (("selector_hook", "gate"),
-                           ("dispatch_hook_storage", "extension")):
-            # bl stock handler -> bl injected service handler
+        for hook in version_data["gate_hooks"]:
             self.asf.write_thumb2_bl_target(
-                self.asf.ptr_to_off(version_data[hook]), prepared[role].storage
+                self.asf.ptr_to_off(hook), prepared["gate"].storage
             )
+        self.asf.write_thumb2_bl_target(
+            self.asf.ptr_to_off(version_data["dispatch_hook_storage"]),
+            prepared["extension"].storage
+        )
         return PatchOutcome.ok()
 
     def mop_callback_dispatcher_available(self):
@@ -2488,6 +2520,16 @@ def run_patcher(args, detail_log=None):
         return 0
 
     asf.prepare_for_patching()
+    fgbl_integrity_required = asf.has_fgbl and any(
+        version_data["bid"] == asf.bid and "integrity_check" in version_data
+        for version_data in AS11_FGBL_PATCH_VERSIONS.values()
+    )
+    if fgbl_integrity_required and any(
+            PATCH_OPTIONS.selected(args, PATCH_OPTIONS.patch(name))
+            for name in ("patch-fgbl-service", "patch-ota-signature-check")):
+        if args.patch_integrity_check is False:
+            raise ValueError("selected FGBL 2.1 patches require --patch-integrity-check y")
+        args.patch_integrity_check = True
     rpc_method_permissions = {
         method: dict(vcid_permissions)
         for method, vcid_permissions in DEFAULT_RPC_METHOD_PERMISSIONS.items()

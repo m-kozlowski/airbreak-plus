@@ -278,10 +278,11 @@ class Air11Verifier:
         return Air11Integrity(self.boot_id, crc, present, signatures, tuple(self.key_errors))
 
 
-def as11_integrity_error(name: str, result: Air11Integrity, *, allow_crc_mismatch=False) -> str | None:
+def as11_integrity_error(name: str, result: Air11Integrity, *, allow_crc_mismatch=False,
+                         allow_unsigned=False) -> str | None:
     """Check a block against the integrity requirements of its selected FGBL."""
     boot = AS11_BOOTLOADERS.get(result.boot_id)
-    if boot and name in boot.signed_blocks:
+    if boot and name in boot.signed_blocks and not allow_unsigned:
         # A known FGBL selects exactly one trusted key.
         if result.signature_errors or len(result.signatures) != 1 or not all(result.signatures.values()):
             return f"{name}: FGBL {result.boot_id} requires a valid signature. {result}"
@@ -395,6 +396,7 @@ class S11Firmware(object):
             for name, off, size in self.blocks()
         }
         self._unverified_blocks = {}
+        self.boot_signatures_disabled = False
         self._prepared = False
 
     def print_info(self):
@@ -1008,8 +1010,10 @@ class S11Firmware(object):
                 raise ValueError(f"output {name} CRC mismatch: {result}")
             if error := as11_integrity_error(name, result):
                 if name == "FGBL":
-                    raise ValueError(f"refusing to write a modified signed FGBL: {error}")
-                print(f"warning: {name} {result}. FGBL {self.bid} will reject this image.", file=sys.stderr)
+                    if not self.boot_signatures_disabled:
+                        raise ValueError(f"refusing to write a modified signed FGBL: {error}")
+                elif not self.boot_signatures_disabled:
+                    print(f"warning: {name} {result}. FGBL {self.bid} will reject this image.", file=sys.stderr)
                 continue
             if name in self._unverified_blocks:
                 length, original = self._unverified_blocks[name]
@@ -1017,7 +1021,7 @@ class S11Firmware(object):
                     print(f"warning: {name} changed without a new signature. "
                           "Bootloaders requiring signed images will reject it.", file=sys.stderr)
             for skf, valid in self.input_checks[name].signatures.items():
-                if valid and not result.signatures.get(skf):
+                if valid and not result.signatures.get(skf) and not self.boot_signatures_disabled:
                     print(f"warning: {name} signature invalid after patching. "
                           f"FGBL with SKF 0x{skf:08x} will reject this image.", file=sys.stderr)
         write_output(filename, memoryview(self.fw)[self.input_offset:], overwrite=overwrite)

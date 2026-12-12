@@ -4,6 +4,8 @@
  * early selector left the service cookie.
  */
 
+#include "fgbl_service_info.h"
+
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int u32;
@@ -57,6 +59,7 @@ extern int sram_flash_writer_program_range(
     void *writer, u32 destination, const void *source, u32 length);
 extern int sram_flash_writer_flush_partial(void *writer);
 
+#define REG16(address) (*(volatile u16 *)(address))
 #define REG32(address) (*(volatile u32 *)(address))
 
 /* Gate-to-extension state passed through fixed SRAM words. */
@@ -79,8 +82,6 @@ extern int sram_flash_writer_flush_partial(void *writer);
 #define SERVICE_COMMAND_READ_LZ4 0x07u
 #define SERVICE_COMMAND_WRITE_LZ4 0x08u
 #define SERVICE_COMMAND_SECURITY_INFO 0x09u
-
-#define SERVICE_SECURITY_UNKNOWN 0xFFu
 
 #define SERVICE_STATUS_OK              0x00u
 #define SERVICE_STATUS_BAD_COMMAND     0x01u
@@ -163,6 +164,13 @@ extern int sram_flash_writer_flush_partial(void *writer);
 #define FLASH_OPTSR_SECURITY (1u << 21)
 #define FLASH_SCAR_CUR1 0x52002030u
 #define FLASH_SCAR_PAGE_MASK 0xFFFu
+
+#ifdef FGBL_VER_2_1_0
+#define FGBL_SELF_SIGNATURE_BRANCH 0x080034F4u
+#define FGBL_APP_CONF_SIGNATURE_BRANCH 0x08003550u
+#define FGBL_OTA0006_RSA_RESULT_BRANCH 0x0800E338u
+#define FGBL_PUBLIC_KEY_SHA256 0x08005B17u
+#endif
 
 /* Minimal STM32H7 clock, GPIO, and FDCAN register map. */
 #define RCC_D2CCIP1R 0x58024450u
@@ -1274,27 +1282,72 @@ static void handle_write_lz4_request(const u8 *request, const u8 *payload,
     );
 }
 
+static u8 boot_signatures_enforced(void)
+{
+#ifdef FGBL_VER_2_1_0
+    u16 self = REG16(FGBL_SELF_SIGNATURE_BRANCH);
+    u16 app_conf = REG16(FGBL_APP_CONF_SIGNATURE_BRANCH);
+
+    if (self == 0xD101u && app_conf == 0xD108u) {
+        return 1u;
+    }
+    if (self == 0xE001u && app_conf == 0xE008u) {
+        return 0u;
+    }
+    return SERVICE_SECURITY_UNKNOWN;
+#else
+    return 0u;
+#endif
+}
+
+static u8 ota0006_signature_policy(void)
+{
+#ifdef FGBL_VER_2_1_0
+    u16 branch = REG16(FGBL_OTA0006_RSA_RESULT_BRANCH);
+
+    if (branch == 0xD109u) {
+        return SERVICE_OTA0006_SIGNATURE_REQUIRED;
+    }
+    if (branch == 0xE009u) {
+        return SERVICE_OTA0006_SIGNATURE_NOT_REQUIRED;
+    }
+    return SERVICE_SECURITY_UNKNOWN;
+#else
+    return SERVICE_OTA0006_UNSUPPORTED;
+#endif
+}
+
 static void send_security_info(u16 sequence)
 {
-    /* FGBL 1.1.0 uses CRCs and has no image verification key. */
-    u8 info[3] = {SERVICE_SECURITY_UNKNOWN, SERVICE_SECURITY_UNKNOWN, 0u};
+    u8 info[SERVICE_SECURITY_FLAGS_SIZE + SERVICE_PUBLIC_KEY_SHA256_SIZE];
+    const u8 *public_key_sha256 = 0;
+    u8 enabled = SERVICE_SECURITY_UNKNOWN;
+    u8 secure = SERVICE_SECURITY_UNKNOWN;
+    u16 length;
     u32 optsr = REG32(FLASH_OPTSR_CUR);
 
+#ifdef FGBL_VER_2_1_0
+    public_key_sha256 = (const u8 *)FGBL_PUBLIC_KEY_SHA256;
+#endif
+
     if (!(optsr & FLASH_OPTSR_OPT_BUSY)) {
-        info[0] = (optsr & FLASH_OPTSR_SECURITY) != 0u;
-        if (!info[0]) {
-            info[1] = 0u;
+        enabled = (optsr & FLASH_OPTSR_SECURITY) != 0u;
+        if (!enabled) {
+            secure = 0u;
         } else {
             u32 scar = REG32(FLASH_SCAR_CUR1);
             u32 first = scar & FLASH_SCAR_PAGE_MASK;
             u32 last = (scar >> 16) & FLASH_SCAR_PAGE_MASK;
 
             /* Air11 uses the bank 1 secure area for FGBL. Equal bounds cover the whole bank. */
-            info[1] = first <= last;
+            secure = first <= last;
         }
     }
+    length = service_encode_security_info(info, sizeof(info), enabled, secure,
+                                          boot_signatures_enforced(),
+                                          ota0006_signature_policy(), public_key_sha256);
     send_packet(SERVICE_COMMAND_SECURITY_INFO, SERVICE_STATUS_OK,
-                sequence, info, sizeof(info));
+                sequence, info, length);
 }
 
 static void handle_packet(struct rx_packet *packet)
@@ -1339,20 +1392,17 @@ static void handle_packet(struct rx_packet *packet)
     }
 
     if (request[2] == SERVICE_COMMAND_INFO) {
-        static const u8 fgbl_bid[16] = "1.1.0.736edbdfd";
-        u8 info[19];
-        u32 i;
+        u8 info[SERVICE_INFO_SIZE];
 
         if (payload_length != 0u) {
             send_error(request, SERVICE_STATUS_BAD_LENGTH);
             return;
         }
-        info[0] = 0u;
-        info[1] = 10u;
-        info[2] = 0u;
-        for (i = 0; i != sizeof(fgbl_bid); ++i) {
-            info[3 + i] = fgbl_bid[i];
-        }
+#ifdef FGBL_VER_2_1_0
+        service_encode_info(info, &fgbl_info_2_1_0);
+#else
+        service_encode_info(info, &fgbl_info_1_1_0);
+#endif
         send_packet(SERVICE_COMMAND_INFO, SERVICE_STATUS_OK,
                     sequence, info, sizeof(info));
         return;

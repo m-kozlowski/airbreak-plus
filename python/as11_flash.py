@@ -88,6 +88,7 @@ from lib.as11_firmware import (  # noqa: E402
     as11_layout_for_fgbl, as11_layout_for_image, as11_standalone_block,
 )
 from lib.as11_patch_versions import (  # noqa: E402
+    AS11_FGBL_PATCH_VERSIONS,
     AS11_OTA_COMPATIBILITY_FINGERPRINT_PRESETS,
     AS11_OTA_FGBL_COMPATIBILITY_FINGERPRINTS,
 )
@@ -245,6 +246,15 @@ class CheckedPayload:
     target: TargetRegion
     data: bytes
     checks: dict[str, Air11Integrity]
+
+    def has_boot_signature_bypass(self) -> bool:
+        if "FGBL" not in self.checks or self.checks["FGBL"].boot_id != "2.1.0.8046cc2bd":
+            return False
+        sites = AS11_FGBL_PATCH_VERSIONS["2_1_0"]
+        return all(
+            self.data[address - self.target.flash_start:address - self.target.flash_start + 2] == bytes.fromhex(after)
+            for address, _, after in sites["integrity_check"]
+        )
 
     def checks_for_device(self, bid: str, skf: int | None) -> dict[str, Air11Integrity]:
         """Select the running bootloader's key only when the update retains it."""
@@ -1331,16 +1341,18 @@ def known_boot_id(identifier: str | None) -> str:
 
 
 def require_integrity(checks: dict[str, Air11Integrity], *, force: bool, label: str,
-                      building: bool = False) -> None:
+                      building: bool = False, allow_unsigned: bool = False) -> None:
     """File builds may retain a bad CRC. Device writes follow the resulting bootloader's policy."""
     for name, result in checks.items():
         boot = AS11_BOOTLOADERS.get(result.boot_id)
         allow_bad_crc = force and (building or boot is None or boot.allow_crc_override)
-        if error := as11_integrity_error(name, result, allow_crc_mismatch=allow_bad_crc):
+        if error := as11_integrity_error(name, result, allow_crc_mismatch=allow_bad_crc,
+                                         allow_unsigned=allow_unsigned):
             raise SystemExit(f"{label}: {error}")
 
 
-def verify_device_payload(bid: str, checked: CheckedPayload, *, force: bool, skf: int | None = None) -> None:
+def verify_device_payload(bid: str, checked: CheckedPayload, *, force: bool, skf: int | None = None,
+                          service_signatures_required: bool | None = None) -> None:
     target = checked.target
     boot = AS11_BOOTLOADERS[bid]
     if "FGBL" in target.blocks:
@@ -1357,7 +1369,10 @@ def verify_device_payload(bid: str, checked: CheckedPayload, *, force: bool, skf
                             "from an FGBL-only image.", image_id, " and ".join(installed))
     elif any(target.layout[name] != boot.layout[name] for name in target.blocks):
         raise SystemExit(f"{target.code}: flash layout mismatch for device bootloader {bid}")
-    require_integrity(checked.checks_for_device(bid, skf), force=force, label=target.code)
+    allow_unsigned = service_signatures_required is False and (
+        "FGBL" not in target.blocks or checked.has_boot_signature_bypass())
+    require_integrity(checked.checks_for_device(bid, skf), force=force, label=target.code,
+                      allow_unsigned=allow_unsigned)
 
 
 def verify_device_update(t: Transport, checked: CheckedPayload, *, force: bool = False) -> tuple[str, int | None]:
@@ -1380,7 +1395,9 @@ def prepare_payload(args, target: TargetRegion) -> CheckedPayload:
     checked = check_payload(payload, target, fix_crc=args.fix_crc)
     for name, result in checked.checks.items():
         print(f"  {name}: {result}")
-    require_integrity(checked.checks, force=args.force, label="input image", building=args.cmd == "build")
+    defer_service_signature_check = args.cmd == "service" and args.service_cmd == "flash"
+    require_integrity(checked.checks, force=args.force, label="input image", building=args.cmd == "build",
+                      allow_unsigned=defer_service_signature_check)
     return checked
 
 
@@ -1471,7 +1488,11 @@ def cmd_service(args) -> int:
 
             target_region = service_flash.target
             bid = known_boot_id(client.info(timeout=args.timeout).fgbl_build_id)
-            verify_device_payload(bid, service_flash, force=args.force)
+            signed_required = bool(AS11_BOOTLOADERS[bid].signed_blocks)
+            if signed_required:
+                signed_required = client.security_info(timeout=args.timeout).boot_signatures_enforced
+            verify_device_payload(bid, service_flash, force=args.force,
+                                  service_signatures_required=signed_required)
             (service_target, _target_name, target_start, target_size,
              erase_size, program_size) = _service_storage("flash")
             _service_write(
@@ -1555,7 +1576,8 @@ def _print_service_security(info) -> None:
     digest = info.public_key_sha256
     print(f"SECURITY enabled:        {state[info.security_enabled]}")
     print(f"FGBL protected:          {state[info.fgbl_secure]}")
-    print(f"Signed images required:  {state[info.requires_signed_images]}")
+    print(f"Boot signatures enforced: {state[info.boot_signatures_enforced]}")
+    print(f"OTA0006 signature:       {info.ota0006_signature_policy.replace('_', ' ')}")
     print(f"Public key SHA-256:      {digest.hex() if digest is not None else 'unavailable'}")
 
 

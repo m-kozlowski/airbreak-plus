@@ -1,10 +1,9 @@
 /*
  * Early FGBL service selector.
  *
- * The stock selector calls this before either the application jump or native
- * SRAM updater copy. Service mode is selected by active-low PF13 or a CAN
- * burst observed directly on PA11. All touched GPIO/RCC state is restored
- * before a stock tail-call.
+ * FGBL 1.1 calls this at its boot selector. FGBL 2.1 calls it while reading
+ * BKP0R and BKP3R, allowing service entry before the boot-attempt limit.
+ * Active-low PF13 or a CAN burst on PA11 selects service mode.
  */
 
 .syntax unified
@@ -16,6 +15,9 @@
 .extern fgbl_stock_request_magic
 .extern fgbl_service_cookie
 .extern fgbl_service_active
+#ifdef FGBL_VER_2_1_0
+.extern fgbl_read_backup_register
+#endif
 
 .equ RCC_AHB4ENR, 0x580244E0
 .equ RCC_GPIOAEN, 0x01
@@ -40,12 +42,34 @@
 .thumb_func
 start:
     push    {r0-r3, r5-r7, lr}
+#ifdef FGBL_VER_2_1_0
+    /* At BKP0R, detect service before the boot-attempt limit is checked. */
+    bl      fgbl_read_backup_register
+    str     r0, [sp]
+    ldr     r5, [sp, #4]
+    cmp     r5, #3
+    beq     .Lcheck_service_cookie
+    cmp     r5, #0
+    bne     .Lstock_selector
+#endif
 
     ldr     r0, =fgbl_service_cookie
     movs    r1, #0
     str     r1, [r0]
     ldr     r0, =fgbl_service_active
     str     r1, [r0]
+
+#ifdef FGBL_VER_2_1_0
+    b       .Lsample_service_request
+.Lcheck_service_cookie:
+    ldr     r0, =fgbl_service_cookie
+    ldr     r0, [r0]
+    ldr     r1, =SERVICE_COOKIE
+    cmp     r0, r1
+    beq     .Lservice
+    b       .Lstock_selector
+.Lsample_service_request:
+#endif
 
     ldr     r5, =RCC_AHB4ENR
     ldr     r6, [r5]
@@ -136,11 +160,20 @@ start:
     ldr     r1, =SERVICE_COOKIE
     str     r1, [r0]
     dsb
+#ifdef FGBL_VER_2_1_0
+    movs    r0, #0
+    str     r0, [sp]
+    pop     {r0-r3, r5-r7, pc}
+#else
     pop     {r0-r3, r5-r7, lr}
     mov     r0, sp
     b.w     fgbl_copy_sram_updater_and_jump
+#endif
 
 .Lstock_selector:
+#ifdef FGBL_VER_2_1_0
+    pop     {r0-r3, r5-r7, pc}
+#else
     /* PF13 released: preserve the stock APP-vs-updater decision. */
     pop     {r0-r3, r5-r7, lr}
     ldr     r0, =fgbl_stock_request_magic
@@ -152,5 +185,6 @@ start:
 .Lstock_updater:
     mov     r0, sp
     b.w     fgbl_copy_sram_updater_and_jump
+#endif
 
 .size start, . - start

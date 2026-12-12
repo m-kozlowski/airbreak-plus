@@ -37,8 +37,19 @@ AS11_OTA_FGBL_COMPATIBILITY_FINGERPRINTS = {
 # TODO: Integrate FGBL patch metadata with the version-maintenance workflow.
 AS11_FGBL_PATCH_VERSIONS = {
     "1_1_0": {
-        "selector_hook": 0x080009F6,
+        "bid": "1.1.0.736edbdfd",
+        "gate_hooks": (0x080009F6,),
         "dispatch_hook_storage": 0x08009AB2,
+    },
+    "2_1_0": {
+        "bid": "2.1.0.8046cc2bd",
+        "gate_hooks": (0x08003502, 0x08003524),
+        "dispatch_hook_storage": 0x0800CC86,
+        "integrity_check": (
+            (0x080034F4, "01d1", "01e0"),
+            (0x08003550, "08d1", "08e0"),
+        ),
+        "ota_signature_check": (0x0800E338, "09d1", "09e0"),
     },
 }
 

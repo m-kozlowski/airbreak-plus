@@ -345,24 +345,20 @@ readback rules as WRITE. The successful response payload MUST be empty.
 
 ### SECURITY_INFO (`0x09`)
 
-The request payload MUST be empty. The response describes the current flash
-protection and the running bootloader's signature requirements.
+The request payload MUST be empty. The response describes flash protection,
+boot signature checks, and the OTA `0006` signature policy.
 
 | Offset | Size | Field | Meaning |
 |--------|------|-------|---------|
 | `0x00` | 1 | `security_enabled` | The MCU SECURITY option is enabled. |
 | `0x01` | 1 | `fgbl_secure` | SECURITY is enabled and bank 1 has a nonempty secure area, assumed to protect FGBL on Air11. |
-| `0x02` | 1 | `requires_signed_images` | The bootloader requires signed CONF and APPL. |
-| `0x03` | 32, optional | `public_key_sha256` | SHA-256 of the 512-byte RSA modulus followed by the 3-byte exponent, both big-endian. |
+| `0x02` | 1 | `boot_signatures_enforced` | Startup enforces FGBL, CONF, and APPL signatures. |
+| `0x03` | 1 | `ota0006_signature_policy` | `0` signature not required; `1` required; `2` format unsupported; `0xff` unknown. |
+| `0x04` | 32, optional | `public_key_sha256` | SHA-256 of the 512-byte RSA modulus followed by the 3-byte exponent, both big-endian. |
 
-Each flag is `0` (no), `1` (yes) or `0xff` (unknown). The response MUST be
-3 bytes when the digest is unavailable and 35 bytes when it is present.
-Clients MUST reject other lengths and flag values. A `BadCommand` response
-means all three flags are unknown and the digest is unavailable.
-
-On FGBL 1.1.0, service 0.10.0 reports `requires_signed_images=0` and omits
-the digest. While flash options are changing, both protection flags are
-unknown.
+The first three fields use `0` (no), `1` (yes), or `0xff` (unknown). The response
+is 4 bytes without `public_key_sha256` and 36 bytes with it. Clients MUST
+reject other lengths or field values.
 
 ## Status values
 

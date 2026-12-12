@@ -77,8 +77,9 @@ ISOTP_MAX_PACKET_SIZE = 0xFFF
 _HEADER = struct.Struct("<BBBBHH")
 _CRC = struct.Struct("<H")
 _INFO = struct.Struct("<BBB16s")
-_SECURITY_FLAGS = struct.Struct("<BBB")
+_SECURITY_FLAGS = struct.Struct("<BBBB")
 _SECURITY_VALUES = {0: False, 1: True, 0xFF: None}
+_OTA0006_SIGNATURE_POLICIES = {0: "not_required", 1: "required", 2: "unsupported", 0xFF: "unknown"}
 _READ = struct.Struct("<BIH")
 _ERASE = struct.Struct("<BII")
 _WRITE = struct.Struct("<BI")
@@ -124,7 +125,8 @@ class ServiceInfo:
 class ServiceSecurityInfo:
     security_enabled: bool | None = None
     fgbl_secure: bool | None = None
-    requires_signed_images: bool | None = None
+    boot_signatures_enforced: bool | None = None
+    ota0006_signature_policy: str = "unknown"
     public_key_sha256: bytes | None = None
 
 
@@ -196,14 +198,15 @@ class _ServiceClient:
             raise
 
         if len(payload) not in (_SECURITY_FLAGS.size, _SECURITY_FLAGS.size + 32):
-            raise FramingError(f"service SECURITY_INFO payload has {len(payload)} bytes; expected 3 or 35")
+            raise FramingError(f"service SECURITY_INFO payload has {len(payload)} bytes; expected 4 or 36")
         flags = _SECURITY_FLAGS.unpack_from(payload)
-        if any(value not in _SECURITY_VALUES for value in flags):
+        if any(value not in _SECURITY_VALUES for value in flags[:3]) or flags[3] not in _OTA0006_SIGNATURE_POLICIES:
             raise FramingError(f"invalid service SECURITY_INFO flags: {flags}")
         return ServiceSecurityInfo(
             security_enabled=_SECURITY_VALUES[flags[0]],
             fgbl_secure=_SECURITY_VALUES[flags[1]],
-            requires_signed_images=_SECURITY_VALUES[flags[2]],
+            boot_signatures_enforced=_SECURITY_VALUES[flags[2]],
+            ota0006_signature_policy=_OTA0006_SIGNATURE_POLICIES[flags[3]],
             public_key_sha256=payload[_SECURITY_FLAGS.size:] or None,
         )
 
