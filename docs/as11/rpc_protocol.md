@@ -76,7 +76,7 @@ methods. Select a method name to open its full reference.
 | [`ClearAutoConnectList`](#clearautoconnectlist) | `0x56` | 1.0 | service | none | clear the Bluetooth auto-connect list |
 | [`ConfirmKeyExchange`](#confirmkeyexchange) | `0x49` | 2.0 | BLE plaintext | `clientConfirmation` | confirm first-pairing SRP key exchange |
 | [`DiscardPairKey`](#discardpairkey) | `0x57` | 1.0 | BLE encrypted | none | remove stored BLE pairing material |
-| [`EnableSecurity`](#enablesecurity) | `0x6e` | 1.0 | service | none | store the retained security-request marker |
+| [`EnableSecurity`](#enablesecurity) | `0x6e` | 1.0 | service | none | protect bootloader flash after the next reset |
 | [`EnterLearnTargets`](#enterlearntargets) | `0x6f` | 1.0 | application | none | enter learn-targets state |
 | [`EnterMaskFit`](#entermaskfit) | `0x41` | 2.0 | application | `maskFitPressure` | enter mask-fit state at a requested pressure |
 | [`EnterStandby`](#enterstandby) | `0x1a` | 1.0 | application | none | request standby state |
@@ -325,9 +325,9 @@ A successful request returns a boolean success value.
 
 ### EnableSecurity
 
-`EnableSecurity` records a retained service request for the lower security
-path. The application handler itself does not change live RPC or BLE
-permissions.
+`EnableSecurity` schedules secure-only protection for the bootloader flash
+region (`0x08000000..0x0801ffff`) on the next reset. It is supported by
+FGBL 2.1.0.
 
 Request:
 
@@ -337,11 +337,11 @@ Request:
 
 The `params` member is omitted.
 
-The method is accepted only when the active software-identification record has
-passed the firmware validity check. It then stores the retained request marker
-`0xA1C01075` in the fatal-error state. The APPL handler does not directly
-change BLE, RPC, or runtime security permissions. The success result shape and
-the lower-level consumer of the retained marker have not been identified.
+The call returns without restarting the device. At the next reset, FGBL
+enables the MCU `SECURITY` option and configures the bootloader region as
+secure-only flash; the MCU resets again to apply the change. After boot,
+`SecurityStatus` (`_SBE`) reports `On` when protection is active. With stock
+FGBL 1.1.0, the request fails with `-11006`.
 
 ### EnterLearnTargets
 
