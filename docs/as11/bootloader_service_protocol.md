@@ -6,9 +6,9 @@ or writing backup SRAM. It is independent of the application JSON-RPC and
 DatagramCan protocols.
 
 This document describes protocol version 2 and the implementation profile of
-service version 0.9.1. Requirements use `MUST`, `SHOULD`, and `MAY` as
-normative terms. Text explicitly marked as an implementation profile describes
-0.9.1 rather than a general protocol requirement.
+service version 0.10.0. Requirements use `MUST`, `SHOULD`, and `MAY` as
+normative terms. Statements about a specific service release apply only to
+that implementation.
 
 ## Contents
 
@@ -27,6 +27,7 @@ normative terms. Text explicitly marked as an implementation profile describes
   - [RESET](#reset-0x06)
   - [READ_LZ4](#read_lz4-0x07)
   - [WRITE_LZ4](#write_lz4-0x08)
+  - [SECURITY_INFO](#security_info-0x09)
 - [Status values](#status-values)
 - [Error mapping](#error-mapping)
 - [AirCANnect TCP transport](#aircannect-tcp-transport)
@@ -95,19 +96,19 @@ packet uses a First Frame and at least one Consecutive Frame. Single Frame is
 recognized by the transport decoder but cannot contain a complete service
 packet.
 
-The 0.9.1 service advertises `BS=32`, `STmin=0` while receiving requests. A
+The 0.10.0 service advertises `BS=32`, `STmin=0` while receiving requests. A
 host MUST obey the values in each Flow Control frame rather than assume these
 constants. It MUST stop after each nonzero `BS` block and wait for another
 Continue To Send Flow Control frame.
 
 When sending a response, the service MUST follow the `BS` supplied by the
 host. `BS=0` permits sending the remainder of the packet without another Flow
-Control frame. The 0.9.1 service transmitter supports only `STmin=0`; a
+Control frame. The 0.10.0 service transmitter supports only `STmin=0`; a
 conforming host MUST advertise zero to that implementation. It accepts
 Continue To Send and Wait flow statuses and rejects Overflow or unsupported
 Flow Control values.
 
-The 0.9.1 service abandons a response after 1000 ms waiting for Flow Control.
+The 0.10.0 service abandons a response after 1000 ms waiting for Flow Control.
 Wait frames do not extend this deadline. A new First Frame or Single Frame
 during this wait immediately abandons the old response and is processed as
 a new request.
@@ -166,10 +167,10 @@ MUST NOT accept a response with a different value. Wrap from `0xffff` to
 
 The protocol defines no operation deadline and provides no progress or
 keepalive packets. ERASE and WRITE respond only after storage verification.
-After a timeout, a client MUST treat the result as unknown. It MAY retry INFO
-or READ. Before repeating ERASE or WRITE, it SHOULD reconnect and inspect the
-affected storage when doing so is possible. It MUST NOT assume that absence of
-a response means that a mutation did not occur.
+After a timeout, a client MUST treat the result as unknown. It MAY retry INFO,
+SECURITY_INFO or READ. Before repeating ERASE or WRITE, it SHOULD reconnect
+and inspect the affected storage when doing so is possible. It MUST NOT
+assume that absence of a response means that a mutation did not occur.
 
 Malformed ISO-TP traffic, a packet shorter than the fixed header and CRC, or a
 packet with the wrong magic MAY be discarded without a response.
@@ -189,9 +190,10 @@ The command field is one byte:
 | `0x06` | RESET |
 | `0x07` | READ_LZ4 |
 | `0x08` | WRITE_LZ4 |
-| `0x09..0xff` | reserved for compatible extension |
+| `0x09` | SECURITY_INFO |
+| `0x0a..0xff` | reserved for compatible extension |
 
-A direct-CAN client MUST NOT send a reserved command or ENTER. The 0.9.1
+A direct-CAN client MUST NOT send a reserved command or ENTER. The 0.10.0
 service returns `BadCommand` for any command not listed above.
 
 ## Targets and geometry
@@ -206,7 +208,7 @@ Protocol version 2 assigns these one-byte target IDs:
 | `BKPS` | `0x03` | offset from start of backup SRAM |
 | reserved | `0x04..0xff` | none |
 
-The 0.9.1 implementation profile uses this geometry:
+The 0.10.0 implementation profile uses this geometry:
 
 | Property | `FGCB` | `SPIN` | `BKPS` |
 |----------|--------|--------|--------|
@@ -341,6 +343,27 @@ between 1 and 4078 bytes and MUST decode to exactly the declared raw length.
 The decoded range follows the same target, alignment, erase, programming, and
 readback rules as WRITE. The successful response payload MUST be empty.
 
+### SECURITY_INFO (`0x09`)
+
+The request payload MUST be empty. The response describes the current flash
+protection and the running bootloader's signature requirements.
+
+| Offset | Size | Field | Meaning |
+|--------|------|-------|---------|
+| `0x00` | 1 | `security_enabled` | The MCU SECURITY option is enabled. |
+| `0x01` | 1 | `fgbl_secure` | SECURITY is enabled and bank 1 has a nonempty secure area, assumed to protect FGBL on Air11. |
+| `0x02` | 1 | `requires_signed_images` | The bootloader requires signed CONF and APPL. |
+| `0x03` | 32, optional | `public_key_sha256` | SHA-256 of the 512-byte RSA modulus followed by the 3-byte exponent, both big-endian. |
+
+Each flag is `0` (no), `1` (yes) or `0xff` (unknown). The response MUST be
+3 bytes when the digest is unavailable and 35 bytes when it is present.
+Clients MUST reject other lengths and flag values. A `BadCommand` response
+means all three flags are unknown and the digest is unavailable.
+
+On FGBL 1.1.0, service 0.10.0 reports `requires_signed_images=0` and omits
+the digest. While flash options are changing, both protection flags are
+unknown.
+
 ## Status values
 
 | Value | Name | Meaning |
@@ -365,7 +388,7 @@ every unknown nonzero status as command failure.
 
 ## Error mapping
 
-The 0.9.1 service reports the first error reached in its validation order.
+The 0.10.0 service reports the first error reached in its validation order.
 Malformed ISO-TP or a packet too short to contain the service header and CRC
 produces no service response.
 
@@ -413,6 +436,7 @@ Command validation:
 | WRITE_LZ4 | target or range is invalid | same result as WRITE |
 | WRITE_LZ4 | block does not decode to the declared raw length | `DecodeFailure` |
 | WRITE_LZ4 | programming or readback fails | same result as WRITE |
+| SECURITY_INFO | payload is not empty | `BadLength` |
 
 If response transmission itself fails, the service cannot report a status.
 RESET requests the MCU reset only after its successful response has completed

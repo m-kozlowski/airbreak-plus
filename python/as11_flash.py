@@ -1459,6 +1459,10 @@ def cmd_service(args) -> int:
             _print_service_identity(info)
             return 0
 
+        if args.service_cmd == "security-info":
+            _print_service_security(client.security_info(timeout=args.timeout))
+            return 0
+
         if args.service_cmd == "enter":
             return 0
 
@@ -1544,6 +1548,15 @@ def _print_service_identity(info) -> None:
     version = ".".join(str(part) for part in info.service_version)
     print(f"Service: {version}")
     print(f"FGBL:    {info.fgbl_build_id}")
+
+
+def _print_service_security(info) -> None:
+    state = {True: "yes", False: "no", None: "unknown"}
+    digest = info.public_key_sha256
+    print(f"SECURITY enabled:        {state[info.security_enabled]}")
+    print(f"FGBL protected:          {state[info.fgbl_secure]}")
+    print(f"Signed images required:  {state[info.requires_signed_images]}")
+    print(f"Public key SHA-256:      {digest.hex() if digest is not None else 'unavailable'}")
 
 
 def _service_enter(client, transport, *, entry_timeout: float) -> None:
@@ -2329,6 +2342,10 @@ def main(argv=None) -> int:
     p_s_info = service_sub.add_parser("info", help="query service identity")
     _add_device_args(p_s_info, show_help=False)
     _add_service_link_args(p_s_info, defaults=False)
+
+    p_s_security = service_sub.add_parser("security-info", help="show flash protection and firmware signature requirements")
+    _add_device_args(p_s_security, show_help=False)
+    _add_service_link_args(p_s_security, defaults=False)
 
     p_s_enter = service_sub.add_parser(
         "enter", help="enter service mode during a reset"

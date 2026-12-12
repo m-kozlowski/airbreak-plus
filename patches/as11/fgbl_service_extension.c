@@ -78,6 +78,9 @@ extern int sram_flash_writer_flush_partial(void *writer);
 #define SERVICE_COMMAND_RESET 0x06u
 #define SERVICE_COMMAND_READ_LZ4 0x07u
 #define SERVICE_COMMAND_WRITE_LZ4 0x08u
+#define SERVICE_COMMAND_SECURITY_INFO 0x09u
+
+#define SERVICE_SECURITY_UNKNOWN 0xFFu
 
 #define SERVICE_STATUS_OK              0x00u
 #define SERVICE_STATUS_BAD_COMMAND     0x01u
@@ -153,6 +156,13 @@ extern int sram_flash_writer_flush_partial(void *writer);
 
 #define BKPSRAM_BASE 0x38800000u
 #define BKPSRAM_SIZE 0x00001000u
+
+/* Current STM32H7 flash options. SCAR bounds are inclusive 256-byte pages. */
+#define FLASH_OPTSR_CUR 0x5200201Cu
+#define FLASH_OPTSR_OPT_BUSY (1u << 0)
+#define FLASH_OPTSR_SECURITY (1u << 21)
+#define FLASH_SCAR_CUR1 0x52002030u
+#define FLASH_SCAR_PAGE_MASK 0xFFFu
 
 /* Minimal STM32H7 clock, GPIO, and FDCAN register map. */
 #define RCC_D2CCIP1R 0x58024450u
@@ -1264,6 +1274,29 @@ static void handle_write_lz4_request(const u8 *request, const u8 *payload,
     );
 }
 
+static void send_security_info(u16 sequence)
+{
+    /* FGBL 1.1.0 uses CRCs and has no image verification key. */
+    u8 info[3] = {SERVICE_SECURITY_UNKNOWN, SERVICE_SECURITY_UNKNOWN, 0u};
+    u32 optsr = REG32(FLASH_OPTSR_CUR);
+
+    if (!(optsr & FLASH_OPTSR_OPT_BUSY)) {
+        info[0] = (optsr & FLASH_OPTSR_SECURITY) != 0u;
+        if (!info[0]) {
+            info[1] = 0u;
+        } else {
+            u32 scar = REG32(FLASH_SCAR_CUR1);
+            u32 first = scar & FLASH_SCAR_PAGE_MASK;
+            u32 last = (scar >> 16) & FLASH_SCAR_PAGE_MASK;
+
+            /* Air11 uses the bank 1 secure area for FGBL. Equal bounds cover the whole bank. */
+            info[1] = first <= last;
+        }
+    }
+    send_packet(SERVICE_COMMAND_SECURITY_INFO, SERVICE_STATUS_OK,
+                sequence, info, sizeof(info));
+}
+
 static void handle_packet(struct rx_packet *packet)
 {
     const u8 *request = packet->bytes;
@@ -1315,8 +1348,8 @@ static void handle_packet(struct rx_packet *packet)
             return;
         }
         info[0] = 0u;
-        info[1] = 9u;
-        info[2] = 1u;
+        info[1] = 10u;
+        info[2] = 0u;
         for (i = 0; i != sizeof(fgbl_bid); ++i) {
             info[3 + i] = fgbl_bid[i];
         }
@@ -1325,6 +1358,14 @@ static void handle_packet(struct rx_packet *packet)
         return;
     }
 
+    if (request[2] == SERVICE_COMMAND_SECURITY_INFO) {
+        if (payload_length != 0u) {
+            send_error(request, SERVICE_STATUS_BAD_LENGTH);
+            return;
+        }
+        send_security_info(sequence);
+        return;
+    }
     if (request[2] == SERVICE_COMMAND_READ) {
         handle_read_request(request, payload, payload_length);
         return;

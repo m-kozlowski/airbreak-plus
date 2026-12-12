@@ -30,6 +30,7 @@ COMMAND_WRITE = 0x05
 COMMAND_RESET = 0x06
 COMMAND_READ_LZ4 = 0x07
 COMMAND_WRITE_LZ4 = 0x08
+COMMAND_SECURITY_INFO = 0x09
 
 STATUS_OK = 0x00
 STATUS_BAD_COMMAND = 0x01
@@ -76,6 +77,8 @@ ISOTP_MAX_PACKET_SIZE = 0xFFF
 _HEADER = struct.Struct("<BBBBHH")
 _CRC = struct.Struct("<H")
 _INFO = struct.Struct("<BBB16s")
+_SECURITY_FLAGS = struct.Struct("<BBB")
+_SECURITY_VALUES = {0: False, 1: True, 0xFF: None}
 _READ = struct.Struct("<BIH")
 _ERASE = struct.Struct("<BII")
 _WRITE = struct.Struct("<BI")
@@ -117,6 +120,14 @@ class ServiceInfo:
     fgbl_build_id: str
 
 
+@dataclass(frozen=True)
+class ServiceSecurityInfo:
+    security_enabled: bool | None = None
+    fgbl_secure: bool | None = None
+    requires_signed_images: bool | None = None
+    public_key_sha256: bytes | None = None
+
+
 class _ServiceClient:
     """Common request and response handling for service transports."""
 
@@ -151,6 +162,8 @@ class _ServiceClient:
                 f"received 0x{response.command:02X}"
             )
         if response.status != STATUS_OK:
+            if response.payload:
+                raise FramingError("service error response must not carry a payload")
             raise ServiceResponseError(response.command, response.status)
         return response.payload
 
@@ -172,6 +185,26 @@ class _ServiceClient:
         return ServiceInfo(
             service_version=(major, minor, patch),
             fgbl_build_id=build_id,
+        )
+
+    def security_info(self, *, timeout: float = 5.0) -> ServiceSecurityInfo:
+        try:
+            payload = self.request(COMMAND_SECURITY_INFO, timeout=timeout)
+        except ServiceResponseError as exc:
+            if exc.command == COMMAND_SECURITY_INFO and exc.status == STATUS_BAD_COMMAND:
+                return ServiceSecurityInfo()
+            raise
+
+        if len(payload) not in (_SECURITY_FLAGS.size, _SECURITY_FLAGS.size + 32):
+            raise FramingError(f"service SECURITY_INFO payload has {len(payload)} bytes; expected 3 or 35")
+        flags = _SECURITY_FLAGS.unpack_from(payload)
+        if any(value not in _SECURITY_VALUES for value in flags):
+            raise FramingError(f"invalid service SECURITY_INFO flags: {flags}")
+        return ServiceSecurityInfo(
+            security_enabled=_SECURITY_VALUES[flags[0]],
+            fgbl_secure=_SECURITY_VALUES[flags[1]],
+            requires_signed_images=_SECURITY_VALUES[flags[2]],
+            public_key_sha256=payload[_SECURITY_FLAGS.size:] or None,
         )
 
     def read(self, target: int, offset: int, length: int, *,
