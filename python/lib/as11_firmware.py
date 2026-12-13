@@ -150,6 +150,13 @@ def fgbl_skf(digest):
     return int.from_bytes(digest[:4], "little")
 
 
+def fgbl_public_key_sha256(key):
+    numbers = key.public_numbers()
+    if numbers.e.bit_length() > 24:
+        raise ImageError("FGBL public exponent exceeds 3 bytes")
+    return hashlib.sha256(numbers.n.to_bytes(512, "big") + numbers.e.to_bytes(3, "big")).digest()
+
+
 def load_fgbl_public_key(path, *, expected_digest=None):
     """Only trust a repository key whose identity matches its filename and FGBL."""
     try:
@@ -164,10 +171,7 @@ def load_fgbl_public_key(path, *, expected_digest=None):
         raise ImageError(f"{path}: invalid FGBL public key") from exc
     if not isinstance(key, rsa.RSAPublicKey) or key.key_size != 4096:
         raise ImageError(f"{path}: expected an RSA-4096 public key")
-    numbers = key.public_numbers()
-    if numbers.e.bit_length() > 24:
-        raise ImageError(f"{path}: FGBL public exponent exceeds 3 bytes")
-    digest = hashlib.sha256(numbers.n.to_bytes(512, "big") + numbers.e.to_bytes(3, "big")).digest()
+    digest = fgbl_public_key_sha256(key)
     skf = fgbl_skf(digest)
     if path.name != f"{skf:08x}.pem":
         raise ImageError(f"{path}: public key has SKF 0x{skf:08x}")

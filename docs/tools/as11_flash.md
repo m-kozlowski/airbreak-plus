@@ -92,7 +92,7 @@ bridge, default port `39011`. See [connection syntax](as11_config.md#connection)
 | `--fingerprint-preset NAME` | `build`, `flash` | Default `auto`: live `flash` queries `ApplicationIdentifier`; for FGBL-only updates, a missing application preset falls back to `BootloaderIdentifier`. Offline `build` requires an explicit preset or fingerprint overrides when needed |
 | `--conf-appl-fingerprint U32` | `build`, `flash` | Override CONF/APPL compatibility fingerprint |
 | `--fgbl-appl-fingerprint U32` | `build`, `flash` | Override FGBL/APPL compatibility fingerprint |
-| `--fg-security-fingerprint U32` | `build`, `flash` | Override security fingerprint; queried live, zero offline |
+| `--fg-security-fingerprint U32` | `build`, `flash` | Select the FGBL public-key digest by `_SKF`; queried live, zero offline |
 | `--fix-crc` | `build`, `flash` | Repair input CRC footers in memory |
 | `--force` | `build`, `flash`, `upload` | Override local validation failures |
 | `--dry-run` | `flash`, `upload` | Validate and preview the plan offline; `flash` requires explicit fingerprints when automatic discovery would need the device |
@@ -102,7 +102,9 @@ bridge, default port `39011`. See [connection syntax](as11_config.md#connection)
 override preset values.
 
 For the security fingerprint, live `flash` reads `_SBA` and `_SKF` unless
-overridden. When `_SBA` is `No`, it uses zero.
+overridden. When `_SBA` is `No`, it uses zero. An offline `build` for a device
+with FGBL 2.1.0 requires `--fg-security-fingerprint`; the full digest is
+derived from the matching public key in `keys/fgbl/`.
 
 Input options and target selection are listed under [Firmware inputs](#firmware-inputs).
 Apply options are listed under [Apply modes](#apply-modes).

@@ -84,8 +84,9 @@ from resmed_credentials import load_all_credentials  # noqa: E402
 from lib.as11_firmware import (  # noqa: E402
     AS11_APCX_BLOCKS, AS11_BLOCK_NAMES, AS11_BOOTLOADERS, AS11_FLASH_BASE as FLASH_BASE,
     AS11_FULL_IMAGE_SIZE as FULL_FLASH_SIZE, AS11_IMAGE_SIZES, AS11_LAYOUT,
-    Air11Integrity, Air11Verifier, as11_boot_id, as11_has_fgbl, as11_integrity_error,
-    as11_layout_for_fgbl, as11_layout_for_image, as11_standalone_block,
+    FGBL_KEY_DIR, Air11Integrity, Air11Verifier, as11_boot_id, as11_has_fgbl,
+    as11_integrity_error, as11_layout_for_fgbl, as11_layout_for_image,
+    as11_standalone_block, fgbl_public_key_sha256, load_fgbl_public_key,
 )
 from lib.as11_patch_versions import (  # noqa: E402
     AS11_FGBL_PATCH_VERSIONS,
@@ -417,6 +418,18 @@ def fetch_fg_security_fingerprint(t: Transport, *, for_descriptor: bool = True) 
     return value & 0xFFFFFFFF
 
 
+def fg_security_digest(skf: int) -> bytes:
+    if skf == 0:
+        return bytes(32)
+    path = FGBL_KEY_DIR / f"{skf:08x}.pem"
+    if not path.is_file():
+        raise SystemExit(f"unknown FGBL public key (SKF 0x{skf:08X}); cannot build the 0005 security digest")
+    try:
+        return fgbl_public_key_sha256(load_fgbl_public_key(path))
+    except (ImageError, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
+
+
 def fetch_firmware_identifier(t: Transport, name: str) -> str | None:
     """Read an application or bootloader build identifier."""
     try:
@@ -727,7 +740,7 @@ def build_descriptor(target: TargetRegion, rest: bytes,
     desc[0x04:0x08] = target.code.encode("ascii")
     put_u32(desc, 0x08, conf_appl_compatibility_fingerprint)
     put_u32(desc, 0x0C, fgbl_appl_compatibility_fingerprint)
-    put_u32(desc, 0x10, fg_security_fingerprint)
+    desc[0x10:0x30] = fg_security_digest(fg_security_fingerprint)
     put_u32(desc, 0x40, len(rest))
     put_u32(desc, 0x44, crc32_final(rest))
     put_u32(desc, 0x48, segment_count)
@@ -2153,9 +2166,9 @@ def _add_build_args(p: argparse.ArgumentParser) -> None:
                    dest="fgbl_appl_compatibility_fingerprint", metavar="U32",
                    help="override the FGBL/APPL compatibility fingerprint")
     p.add_argument("--fg-security-fingerprint", type=parse_u32, default=None, metavar="U32",
-                   help="override the FG security fingerprint normally "
-                        "resolved from _SBA and _SKF; offline build defaults "
-                        "to 0")
+                   help="select the FGBL public-key digest by its _SKF value; "
+                        "flash reads it from the device, while offline build "
+                        "defaults to 0 (FGBL 1.1 only)")
     p.add_argument("--fix-crc", action="store_true",
                    help="recompute and patch CRC16-CCITT footers in memory "
                         "before building (for hand-edited payloads where "
