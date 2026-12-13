@@ -87,7 +87,7 @@ from lib.as11_firmware import (  # noqa: E402
     AS11_FULL_IMAGE_SIZE as FULL_FLASH_SIZE, AS11_IMAGE_SIZES, AS11_LAYOUT,
     FGBL_KEY_DIR, Air11Integrity, Air11Verifier, as11_boot_id, as11_has_fgbl,
     as11_bootloader, as11_integrity_error, as11_layout_for_fgbl, as11_layout_for_image,
-    as11_standalone_block, fgbl_public_key_sha256, load_fgbl_public_key,
+    as11_standalone_block, fgbl_public_key_sha256, load_fgbl_public_key, openfgbl_version,
 )
 from lib.as11_patch_versions import (  # noqa: E402
     AS11_FGBL_PATCH_VERSIONS,
@@ -1409,15 +1409,27 @@ def verify_device_payload(bid: str, checked: CheckedPayload, *, skf: int | None 
 
 
 def verify_device_update(t: Transport, checked: CheckedPayload, *, force: bool = False) -> tuple[str, int | None]:
+    # Keep APPL's compatibility ID for the descriptor, even when it reports OpenFGBL separately.
     identifier = fetch_firmware_identifier(t, "BootloaderIdentifier")
-    bid = known_boot_id(identifier)
+    version = fetch_firmware_identifier(t, "OpenFgblVersion")
+    bid = f"OpenFGBL {version}"
+    if openfgbl_version(bid) is None:
+        bid = known_boot_id(identifier)
+    else:
+        log.info("device reports %s (BootloaderIdentifier %s)", bid, identifier)
     boot = as11_bootloader(bid)
     target = checked.target
     skf = None
     signatures = SignaturePolicy.ENFORCE
     if "FGBL" in target.blocks:
         if not boot.accepts_fgbl_ota0005:
-            raise SystemExit(f"FGBL {bid} does not accept {target.code} in OTA!0005")
+            # Stock APPL exposes OpenFGBL's boot-info but lacks the version RPC.
+            if force:
+                skf = fetch_fg_security_fingerprint(t, for_descriptor=False)
+            if skf != 0:
+                raise SystemExit(f"FGBL {bid} does not accept {target.code} in OTA!0005")
+            log.warning("--force: %s has SKF zero and no confirmed OpenFGBL version. "
+                        "Stock FGBL does not accept %s in OTA!0005.", bid, target.code)
     elif any(name in boot.signed_blocks for name in target.blocks):
         skf = fetch_fg_security_fingerprint(t, for_descriptor=False)
         if force:
