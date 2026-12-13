@@ -9,7 +9,7 @@ class CompiledPayloadError(ValueError):
 
 
 class CompiledPayloadUnavailable(CompiledPayloadError):
-    """A required build artifact is missing or linked for another layout."""
+    """The selected firmware has no allocation for an optional payload."""
 
 
 @dataclass(frozen=True)
@@ -110,6 +110,16 @@ class CompiledPayloadMixin(object):
     def _payload_version_key(self, region=None):
         raise NotImplementedError
 
+    def _payload_version_supported(self, region=None):
+        raise NotImplementedError
+
+    def _supports_compiled_payload(self, name, region=None):
+        """Check the selected build layout, not the presence of individual artifacts."""
+        if not self._payload_version_supported(region):
+            return False
+        _, layout = self._load_payload_layout(region)
+        return name in layout
+
     def _payload_layout_template(self, region=None):
         return self.PAYLOAD_LAYOUT_TEMPLATE
 
@@ -130,25 +140,30 @@ class CompiledPayloadMixin(object):
         """Return one versioned build artifact or fail with a build hint."""
         path = self._versioned_artifact_path(name, ext, ver)
         if not os.path.isfile(path):
-            raise CompiledPayloadUnavailable(
+            raise CompiledPayloadError(
                 "%s: %s not found (run %s)" %
                 (name, os.path.relpath(path, self._payload_repo_dir()),
                  self.PAYLOAD_BUILD_COMMAND)
             )
         return path
 
-    def _load_versioned_bin(self, name, region=None):
-        """Load a per-version binary or fail with a build hint."""
+    def _load_versioned_payload(self, name, region=None, *, required=False):
+        """A missing dependency cannot be skipped once its consumers are installed."""
+        if not self._supports_compiled_payload(name, region):
+            error = CompiledPayloadError if required else CompiledPayloadUnavailable
+            raise error(
+                "payload layout: %s not allocated for %s" %
+                (name, self._payload_version_key(region))
+            )
+        return self._load_payload_artifacts(name, region)
+
+    def _load_payload_artifacts(self, name, region=None):
+        """Load the binary and ELF, including standalone modules with a linker script."""
         ver = self._payload_version_key(region)
         bin_path = self._require_versioned_artifact(name, "bin", ver)
-        with open(bin_path, "rb") as f:
-            return f.read(), ver
-
-    def _load_versioned_payload(self, name, region=None):
-        """Load a payload binary and require its matching ELF metadata."""
-        data, ver = self._load_versioned_bin(name, region=region)
         elf_path = self._require_versioned_artifact(name, "elf", ver)
-        return data, ver, elf_path
+        with open(bin_path, "rb") as f:
+            return f.read(), ver, elf_path
 
     def _read_payload_layout(self, template, ver, storage_range):
         """Read one generated layout with separate storage and runtime addresses."""
@@ -156,7 +171,7 @@ class CompiledPayloadMixin(object):
             self._payload_repo_dir(), "build", template % ver
         )
         if not os.path.isfile(path):
-            raise CompiledPayloadUnavailable(
+            raise CompiledPayloadError(
                 "payload layout not found: %s (run %s)" %
                 (os.path.relpath(path, self._payload_repo_dir()), self.PAYLOAD_BUILD_COMMAND)
             )
@@ -220,7 +235,7 @@ class CompiledPayloadMixin(object):
         data = bytes(data)
         ver, layout = self._load_payload_layout(region)
         if name not in layout:
-            raise CompiledPayloadUnavailable(
+            raise CompiledPayloadError(
                 "payload layout: %s not allocated for %s" %
                 (name, ver)
             )
@@ -257,7 +272,7 @@ class CompiledPayloadMixin(object):
         elf_path = self._require_versioned_artifact(name, "elf", ver)
         linked_text = elf_text_address(elf_path)
         if linked_text != runtime:
-            raise CompiledPayloadUnavailable(
+            raise CompiledPayloadError(
                 "%s: ELF .text is linked at 0x%08X, layout assigns 0x%08X "
                 "(run %s)" %
                 (name, linked_text, runtime, self.PAYLOAD_BUILD_COMMAND)
@@ -292,7 +307,7 @@ class CompiledPayloadMixin(object):
     def _install_payload(self, payload):
         """Install a prepared payload after checking all parts of a patch."""
         off, data = payload.offset, payload.data
-        current = self.asf.fw[off:off + len(data)]
+        current = bytes(self.asf.fw[off:off + len(data)])
         if current != data:
             if current != bytes([payload.empty_byte]) * len(data):
                 raise CompiledPayloadError(f"{payload.name}: payload area changed after validation")

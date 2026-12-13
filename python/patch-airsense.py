@@ -102,35 +102,28 @@ class ASFirmwarePatches(CompiledPayloadMixin):
     """This class contains the actual patching scripts for specific items"""
 
     PAYLOAD_CAVES_FILE = "patches/s10_code_caves.tsv"
-    PAYLOAD_VERSIONS = frozenset(('0302', '0305', '0306', '0401', '0402'))
-    # Table offset and stock entry count, including the unused callback ID zero.
-    VARIABLE_CALLBACK_TABLES = {
-        'SX584-0204': (0x50888, 38),
-        'SX584-0205': (0x50888, 38),
-        'SX567-0302': (0x757e0, 30),
-        'SX567-0305': (0x75f4c, 30),
-        'SX567-0306': (0x75f48, 30),
-        'SX567-0401': (0x75f48, 30),
-        'SX567-0402': (0x75f48, 30),
+    BLX_DUMP_HOOKS = {
+        'SX577-0200': (0x300e, b'\xfd\xf7\x56\xfa'),
+        'SX585-0200': (0x306e, b'\xfd\xf7\x26\xfa'),
     }
-    UART_STREAM_SCHEMA_HOOKS = {
-        'SX584-0204': (0xe2f24, 0x080bced1),
-        'SX584-0205': (0xe3188, 0x080bd1b1),
-        'SX567-0302': (0xfb3e0, 0x080d947d),
-        'SX567-0305': (0xfbb28, 0x080d9c6d),
-        'SX567-0306': (0xfbb2c, 0x080d9b81),
-        'SX567-0401': (0xfbd8c, 0x080d9de1),
-        'SX567-0402': (0xfc034, 0x080da059),
-    }
-    # Singleton constructor call and the GUI-only take-pending-event call.
-    BUTTON_HOOK_SITES = {
-        'SX584-0204': (0x56218, 0xd061c),
-        'SX584-0205': (0x56218, 0xd08fc),
-        'SX567-0302': (0x82124, 0xea0b0),
-        'SX567-0305': (0x828ac, 0xea8ac),
-        'SX567-0306': (0x8282c, 0xea7c8),
-        'SX567-0401': (0x8282c, 0xeaa28),
-        'SX567-0402': (0x8282c, 0xeaca0),
+    # Layout filenames omit the family, so identify the full CDX before using one.
+    # callbacks: table offset and stock count including ID zero.
+    # buttons: singleton constructor and GUI take-pending-event calls.
+    CDX_PATCH_VERSIONS = {
+        'SX584-0204': dict(callbacks=(0x50888, 38), buttons=(0x56218, 0xd061c),
+                           uart_stream_schema=(0xe2f24, 0x080bced1)),
+        'SX584-0205': dict(callbacks=(0x50888, 38), buttons=(0x56218, 0xd08fc),
+                           uart_stream_schema=(0xe3188, 0x080bd1b1)),
+        'SX567-0302': dict(callbacks=(0x757e0, 30), buttons=(0x82124, 0xea0b0),
+                           uart_stream_schema=(0xfb3e0, 0x080d947d)),
+        'SX567-0305': dict(callbacks=(0x75f4c, 30), buttons=(0x828ac, 0xea8ac),
+                           uart_stream_schema=(0xfbb28, 0x080d9c6d)),
+        'SX567-0306': dict(callbacks=(0x75f48, 30), buttons=(0x8282c, 0xea7c8),
+                           uart_stream_schema=(0xfbb2c, 0x080d9b81)),
+        'SX567-0401': dict(callbacks=(0x75f48, 30), buttons=(0x8282c, 0xeaa28),
+                           uart_stream_schema=(0xfbd8c, 0x080d9de1)),
+        'SX567-0402': dict(callbacks=(0x75f48, 30), buttons=(0x8282c, 0xeaca0),
+                           uart_stream_schema=(0xfc034, 0x080da059)),
     }
     # Page getter, default-page load, and the two inactivity-filter calls.
     LEARN_TARGETS_HOOK_SITES = {
@@ -209,8 +202,14 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             return self.asf.FLASH_BASE, self.asf.FLASH_BASE + 0x4000
         return self.asf.FLASH_BASE, self.asf.FLASH_BASE + len(self.asf.fw)
 
-    def _supports_compiled_payloads(self):
-        return self.asf.cdx_ver.startswith('SX567-') and self._payload_version_key() in self.PAYLOAD_VERSIONS
+    def _payload_version_supported(self, region=None):
+        if region == 'BLX':
+            return self.asf.bid in self.BLX_DUMP_HOOKS
+        return region in (None, 'CDX') and self.asf.cdx_ver in self.CDX_PATCH_VERSIONS
+
+    @property
+    def cdx_hooks(self):
+        return self.CDX_PATCH_VERSIONS.get(self.asf.cdx_ver, {})
 
     def _enum_option_labels(self, var):
         rec = self.asf.find_var(var)
@@ -738,7 +737,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
 
     def variable_callback_register(self, payload, symbol):
         """Assign a new descriptor callback ID to a payload function."""
-        layout = self.VARIABLE_CALLBACK_TABLES.get(self.asf.cdx_ver)
+        layout = self.cdx_hooks.get('callbacks')
         if layout is None:
             raise ValueError("variable callbacks: unsupported CDX version %s" % self.asf.cdx_ver)
         _, stock_count = layout
@@ -772,7 +771,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         """Emit callback chains and redirect firmware to the completed callback table."""
         if not self.variable_callbacks and not self.variable_callback_handlers:
             return PatchOutcome.skip("no additional variable callbacks registered")
-        table, stock_count = self.VARIABLE_CALLBACK_TABLES[self.asf.cdx_ver]
+        table, stock_count = self.cdx_hooks['callbacks']
 
         # Run after stock-slot hooks, including the MOP dispatcher, so the copy
         # retains their pointers. Allocate once after all registrations are known.
@@ -791,7 +790,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         details = []
         if chains:
             name = 'variable_callback_dispatcher'
-            payload, _, elf_path = self._load_versioned_payload(name)
+            payload, _, elf_path = self._load_versioned_payload(name, required=True)
             flash, _ = self._inject_payload(name, payload)
             details.append(self._payload_detail(name, len(payload), flash))
             thunk_addr = self._elf_symbol_addr(elf_path, 'variable_callback_thunk')
@@ -829,7 +828,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
     def button_hook_add(self, event, payload, symbol, *, hold_ms=None, consume=False,
                         on_release=True):
         """Bind a button event; holds can fire on release or once at their threshold."""
-        if self.asf.cdx_ver not in self.BUTTON_HOOK_SITES:
+        if 'buttons' not in self.cdx_hooks:
             raise ValueError("button hooks: unsupported CDX version %s" % self.asf.cdx_ver)
         event_name = event
         event = self.BUTTON_EVENTS.get(event)
@@ -863,9 +862,9 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         """Emit the completed registry and install shared panel/GUI input hooks."""
         if not self.button_handlers:
             return PatchOutcome.skip("no button handlers registered")
-        init_site, take_site = self.BUTTON_HOOK_SITES[self.asf.cdx_ver]
+        init_site, take_site = self.cdx_hooks['buttons']
         name = 'button_hooks'
-        data, _, elf_path = self._load_versioned_payload(name)
+        data, _, elf_path = self._load_versioned_payload(name, required=True)
         start = self._elf_symbol_addr(elf_path, 'start')
         original = self._elf_symbol_addr(elf_path, 'front_panel_input_init')
         take = self._elf_symbol_addr(elf_path, 'button_hooks_take_event')
@@ -897,8 +896,8 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         if self.mop_callback_dispatcher_outcome is not None:
             return self.mop_callback_dispatcher_outcome
 
-        layout = self.VARIABLE_CALLBACK_TABLES.get(self.asf.cdx_ver)
-        if layout is None or not self._supports_compiled_payloads():
+        layout = self.cdx_hooks.get('callbacks')
+        if layout is None or not self._supports_compiled_payload('mop_callback_dispatcher'):
             self.mop_callback_dispatcher_outcome = PatchOutcome.skip(
                 "unsupported CDX version %s" % self.asf.cdx_ver)
             return self.mop_callback_dispatcher_outcome
@@ -1135,7 +1134,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             self.asf.patch(actions, off, checkempty=True)
             abi['custom_menu_actions_addr'] = struct.pack('<I', self.asf.FLASH_BASE + off)
 
-        shared, _, _ = self._load_versioned_payload('gui_objects')
+        shared, _, _ = self._load_versioned_payload('gui_objects', required=True)
         self._inject_payload('gui_objects', shared)
         data, _, elf_path = self._load_versioned_payload('custom_menu_hooks')
         flash, _ = self._inject_payload('custom_menu_hooks', data, abi=abi)
@@ -1490,8 +1489,9 @@ class ASFirmwarePatches(CompiledPayloadMixin):
     def enable_learn_targets(self):
         if self.asf.cdx_ver.startswith('SX584-'):
             return PatchOutcome.skip('Learn Targets is already present in the stock Lumis menu')
-        if self.asf.cdx_ver not in self.LEARN_TARGETS_HOOK_SITES:
-            raise ValueError('Learn Targets is unsupported on %s' % self.asf.cdx_ver)
+        if (self.asf.cdx_ver not in self.LEARN_TARGETS_HOOK_SITES or
+                not self._supports_compiled_payload('learn_targets')):
+            return PatchOutcome.skip('Learn Targets is unsupported on %s' % self.asf.cdx_ver)
         mop = self.asf.find_var('MOP')
         if not self.asf.read_u32(mop + self.asf.G8_BITMASK) & self.mop_bitmask('iVAPS'):
             raise ValueError('Learn Targets requires iVAPS in the target mode permissions')
@@ -1835,6 +1835,8 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         features = self.custom_patch_settings_collect_features()
         if not features:
             return PatchOutcome.skip("no active custom-setting features")
+        if not self._supports_compiled_payload('custom_menu_hooks'):
+            return PatchOutcome.skip("unsupported CDX version %s" % self.asf.cdx_ver)
         # The menu hooks always register the mode-visibility handler.
         outcome = self.mop_callback_dispatcher_available()
         if outcome.status != 'OK':
@@ -2183,17 +2185,10 @@ class ASFirmwarePatches(CompiledPayloadMixin):
 
     def patch_blx_dump(self):
         """Add flash dump and the checked RAM loader for EEPROM transfers."""
-        hooks = {
-            'SX577-0200': (0x300e, b'\xfd\xf7\x56\xfa'),
-            'SX585-0200': (0x306e, b'\xfd\xf7\x26\xfa'),
-        }
-        if self.asf.bid not in hooks:
-            return PatchOutcome.skip("unsupported bootloader version %s" % self.asf.bid)
-
         # Load the payload and its flash/SRAM allocation.
         data, _, elf_path = self._load_versioned_payload('blx_dump', region='BLX')
         tail, _, _ = self._load_versioned_payload('blx_dump_tail', region='BLX')
-        module, _, module_elf = self._load_versioned_payload('blx_eeprom', region='BLX')
+        module, _, module_elf = self._load_payload_artifacts('blx_eeprom', region='BLX')
         if elf_binary_data(module_elf) != module:
             raise ValueError('blx_eeprom: binary does not match its ELF (run make binaries)')
         for symbol in ('blx_eeprom_start', 'blx_eeprom_size', 'eeprom_service'):
@@ -2207,7 +2202,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         entry_point = self._elf_symbol_addr(elf_path, 'start')
 
         # Encode the call at its execution address, after BLX relocation to SRAM.
-        hook_offset, original_call = hooks[self.asf.bid]
+        hook_offset, original_call = self.BLX_DUMP_HOOKS[self.asf.bid]
         flash_to_ram = allocation['runtime'] - allocation['storage']
         hook_runtime = self.asf.FLASH_BASE + hook_offset + flash_to_ram
         patched_call = self._encode_thumb_bl_addr(hook_runtime, entry_point)
@@ -2302,7 +2297,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         # the native data-page constructors still require 0x04 and 0x08.
         mask = 0x0e
         self.asf.write_u8(self.asf.find_var('TSS') + self.asf.G6_DEFAULT, mask)
-        if not self._supports_compiled_payloads():
+        if not self._supports_compiled_payload('therapy_screen'):
             return PatchOutcome.ok("TSS mask set to 0x%02X" % mask)
         ver = self._payload_version_key()
         SITES = {
@@ -2397,7 +2392,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         for at, old, new in replacements:
             if self.asf.read_bytes(at, len(old)) not in (old, new):
                 raise ValueError('therapy screen: unexpected bytes at 0x%X' % at)
-        shared, _, _ = self._load_versioned_payload('gui_objects')
+        shared, _, _ = self._load_versioned_payload('gui_objects', required=True)
         self._inject_payload('gui_objects', shared)
         flash, _ = self._inject_payload('therapy_screen', data)
         for at, old, new in replacements:
@@ -2596,6 +2591,8 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         """Request the firmware-backed iVAPS controls from custom settings."""
         if self.asf.cdx_ver in ('SX584-0204', 'SX584-0205'):
             return PatchOutcome.skip('iVAPS controls are already present in the stock Lumis menu')
+        if not self._supports_compiled_payload('ivaps_preview'):
+            return PatchOutcome.skip("unsupported CDX version %s" % self.asf.cdx_ver)
         self.enabled_custom_settings_features.add('ivaps')
         return PatchOutcome.ok()
 
@@ -2615,10 +2612,10 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         if getter is None:
             return PatchOutcome.skip('unsupported CDX version %s' % self.asf.cdx_ver)
 
+        data, _, elf_path = self._load_versioned_payload('target_rh')
         # vldr s0,[pc,#0x1fc]; bx lr
         if self.asf.read_bytes(getter, 6) != bytes.fromhex('9f ed 7f 0a 70 47'):
             raise ValueError('unexpected target RH getter bytes at 0x%X' % getter)
-        data, _, elf_path = self._load_versioned_payload('target_rh')
         start = self._elf_symbol_addr(elf_path, 'start') & ~1
         flash, _ = self._inject_payload('target_rh', data)
         fallback = self._elf_symbol_addr(elf_path, 'target_rh_fallback')
@@ -2634,9 +2631,6 @@ class ASFirmwarePatches(CompiledPayloadMixin):
 
     def patch_humid_start(self):
         """Hold the heated tube at the target RH's temperature while the plate warms."""
-        if not self._supports_compiled_payloads() or 'humid_start' not in self._load_payload_layout()[1]:
-            return PatchOutcome.skip("unsupported CDX version %s" % self.asf.cdx_ver)
-
         data, _, elf_path = self._load_versioned_payload('humid_start')
         # Climate inputs vtable slot +0x3c (HTS getter) and sensors vtable slot
         # +0x1c (humidity-model reference temperature); the vtables come from
@@ -2744,7 +2738,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             '0402': 0xf99f0,
         }
         fptr = FPTR.get(ver)
-        if not self._supports_compiled_payloads() or fptr is None:
+        if fptr is None:
             return PatchOutcome.skip("unsupported CDX version %s" % self.asf.cdx_ver)
 
         # The payload replaces a stock function-table entry. Preserve the
@@ -2958,9 +2952,9 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             '0401': (0xa0fac, 0xa0fd0),
             '0402': (0xa11dc, 0xa1200),
         }
-        if not self._supports_compiled_payloads() or ver not in sites:
-            return PatchOutcome.skip("unsupported CDX version %s" % self.asf.cdx_ver)
-        data, _, elf_path = self._load_versioned_payload('breath_tracking')
+        if ver not in sites:
+            raise ValueError("breath tracking: unsupported CDX version %s" % self.asf.cdx_ver)
+        data, _, elf_path = self._load_versioned_payload('breath_tracking', required=True)
         flash, _ = self._inject_payload('breath_tracking', data)
         details = [self._payload_detail('breath_tracking', len(data), flash)]
         for site, stock, hook in zip(sites[ver], (
@@ -3001,7 +2995,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             '0401': (0xf93d0, (0xa853a, 0xa862a, 0xab072, 0xab180)),
             '0402': (0xf9648, (0xa876a, 0xa885a, 0xab2a2, 0xab3b0)),
         }
-        if not self._supports_compiled_payloads() or ver not in sites:
+        if ver not in sites:
             return PatchOutcome.skip("unsupported CDX version %s" % self.asf.cdx_ver)
         fptr, comparisons = sites[ver]
         details = list(self._inject_function_pointer_payload(
@@ -3033,10 +3027,10 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         bl_off = sites.get(self.asf.cdx_ver)
         if bl_off is None:
             return PatchOutcome.skip("unsupported CDX version %s" % self.asf.cdx_ver)
+        data, _, elf_path = self._load_versioned_payload('s10_lcd_ili9325')
         expected_bl = b'\xFF\xF7\x7A\xFE'
         if self.asf.read_bytes(bl_off, 4) != expected_bl:
             raise ValueError("patch_lcd_ili9325: unexpected LCD board init call bytes at 0x%X" % bl_off)
-        data, _, elf_path = self._load_versioned_payload('s10_lcd_ili9325')
         board_init = self._elf_symbol_addr(elf_path, 'lcd_board_init')
         flash, _ = self._inject_payload('s10_lcd_ili9325', data)
         bl_bytes = self._encode_thumb_bl(bl_off, board_init)
@@ -3138,7 +3132,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             '0401': 0xA30F,
             '0402': 0x681A,
         }
-        if not self._supports_compiled_payloads():
+        if not self._supports_compiled_payload('language_fonts'):
             return PatchOutcome.skip("unsupported CDX version %s" % self.asf.cdx_ver)
 
         ver = self._payload_version_key()
@@ -3314,7 +3308,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
 
     def patch_font_ua(self):
         """Add Ukrainian letters to the standard text font without changing LAN."""
-        if not self._supports_compiled_payloads():
+        if not self._supports_compiled_payload('language_fonts'):
             return PatchOutcome.skip("unsupported CDX version %s" % self.asf.cdx_ver)
 
         # Use the versioned font symbol; no language_fonts code is injected here.
@@ -3523,14 +3517,12 @@ class ASFirmwarePatches(CompiledPayloadMixin):
 
     def patch_backlight_adapt(self):
         """improved backlight response to ambient light"""
-        if self.asf.cdx_ver in ('SX584-0204', 'SX584-0205'):
+        if self.asf.cdx_ver.startswith('SX584-'):
             signature = bytes.fromhex('00F01CF9204600F087F90025')
             gate_delta, expected_gate = 0x256, b'\x4E\xD0'
-        elif self._supports_compiled_payloads():
+        else:
             signature = bytes.fromhex('00F0D5F8204600F03CF90025')
             gate_delta, expected_gate = 0x1C8, b'\x4F\xD0'
-        else:
-            return PatchOutcome.skip("unsupported CDX version %s" % self.asf.cdx_ver)
         data, _, elf_path = self._load_versioned_payload('backlight_adapt')
 
         # bl ambient_update; mov r0,r4; bl backlight_state_machine; movs r5,#0
@@ -3574,12 +3566,10 @@ class ASFirmwarePatches(CompiledPayloadMixin):
 
     def patch_vid_spoof(self):
         """Set VID from therapy mode, using a regional variant where known."""
-        if not self._supports_compiled_payloads():
-            return PatchOutcome.skip("unsupported CDX version %s" % self.asf.cdx_ver)
+        data, _, elf_path = self._load_versioned_payload('vid_spoof')
         outcome = self.mop_callback_dispatcher_available()
         if outcome.status != 'OK':
             return outcome
-        data, _, elf_path = self._load_versioned_payload('vid_spoof')
         handler = self._elf_symbol_addr(elf_path, 'start')
         handler = self.mop_callback_register_handler(handler, 'vid_spoof')
         flash, _ = self._inject_payload('vid_spoof', data)
@@ -3590,7 +3580,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
 
     def patch_uart_stream_schema(self):
         """Report live-stream layouts and the custom-settings menu registry."""
-        hook = self.UART_STREAM_SCHEMA_HOOKS.get(self.asf.cdx_ver)
+        hook = self.cdx_hooks.get('uart_stream_schema')
         if hook is None:
             return PatchOutcome.skip("unsupported CDX version %s" % self.asf.cdx_ver)
         pointer_off, original = hook

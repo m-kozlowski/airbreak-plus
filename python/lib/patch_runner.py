@@ -70,11 +70,7 @@ def _run_patch(option, method, args, deprecated, switch):
     else:
         try:
             outcome = method()
-        except PatchVersionUnavailable as exc:
-            outcome = PatchOutcome.skip(str(exc))
-        except CompiledPayloadUnavailable as exc:
-            if switch is None:
-                raise
+        except (PatchVersionUnavailable, CompiledPayloadUnavailable) as exc:
             outcome = PatchOutcome.skip(str(exc))
     if not isinstance(outcome, PatchOutcome):
         raise TypeError("%s returned %s instead of PatchOutcome" % (option, type(outcome).__name__))

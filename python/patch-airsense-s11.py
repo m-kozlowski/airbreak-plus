@@ -24,7 +24,7 @@ import sys
 from lib.as11_conf_discovery import discover_rpc_json_permission_count
 from lib.as11_firmware import S11Firmware
 from lib.as11_patch_versions import AS11_FGBL_PATCH_VERSIONS, AS11_PATCH_VERSIONS
-from lib.compiled_payload import CompiledPayloadMixin
+from lib.compiled_payload import CompiledPayloadMixin, CompiledPayloadUnavailable
 from lib.patch_runner import (
     PatchOutcome, PatchVersionUnavailable, apply_patch_phases, apply_reported_patch, exit_with,
     run_main, run_unreported_step)
@@ -332,6 +332,13 @@ class S11FirmwarePatches(CompiledPayloadMixin):
                 return "_".join(match.groups())
         raise ValueError("cannot derive %s payload version" % region)
 
+    def _payload_version_supported(self, region=None):
+        if region == "FGBL":
+            return self.asf.has_fgbl and any(
+                self.asf.bid == version["bid"] for version in AS11_FGBL_PATCH_VERSIONS.values()
+            )
+        return region in (None, "APPL") and self.asf.appx_version_key() in AS11_PATCH_VERSIONS
+
     def _payload_layout_template(self, region=None):
         region = "APPL" if region is None else region
         if region == "APPL":
@@ -406,7 +413,7 @@ class S11FirmwarePatches(CompiledPayloadMixin):
         prepared = {}
         for role in ("gate", "extension"):
             name = "as11_fgbl_service_" + role
-            data, _ = self._load_versioned_bin(name, region="FGBL")
+            data, _, _ = self._load_versioned_payload(name, region="FGBL")
             prepared[role] = self._validate_payload(name, data, region="FGBL")
         for payload in prepared.values():
             self._install_payload(payload)
@@ -501,14 +508,12 @@ class S11FirmwarePatches(CompiledPayloadMixin):
 
         ver = self._payload_version_key()
         try:
-            anchors = self._patch_version_data(
-                "mop_callback_dispatcher", ver
-            )
-        except PatchVersionUnavailable as exc:
+            anchors = self._patch_version_data("mop_callback_dispatcher", ver)
+            data, _, elf_path = self._load_versioned_payload(AS11_MOP_CALLBACK_DISPATCHER_PAYLOAD)
+        except (PatchVersionUnavailable, CompiledPayloadUnavailable) as exc:
             self.mop_callback_dispatcher_outcome = PatchOutcome.skip(str(exc))
             return self.mop_callback_dispatcher_outcome
 
-        data, _, elf_path = self._load_versioned_payload(AS11_MOP_CALLBACK_DISPATCHER_PAYLOAD)
         start = self._elf_symbol_addr(elf_path, "start")
         handler_table = self._elf_symbol_addr(
             elf_path, "mop_callback_handler_table"
@@ -621,11 +626,11 @@ class S11FirmwarePatches(CompiledPayloadMixin):
         ver = self._payload_version_key()
         try:
             anchors = self._patch_version_data("rpc_dispatcher", ver)
-        except PatchVersionUnavailable as exc:
+            data, _, elf_path = self._load_versioned_payload(AS11_RPC_DISPATCHER_PAYLOAD)
+        except (PatchVersionUnavailable, CompiledPayloadUnavailable) as exc:
             self.rpc_dispatcher_outcome = PatchOutcome.skip(str(exc))
             return self.rpc_dispatcher_outcome
 
-        data, _, elf_path = self._load_versioned_payload(AS11_RPC_DISPATCHER_PAYLOAD)
         start = self._elf_symbol_addr(elf_path, "start")
         registry_ctor = self._elf_symbol_addr(elf_path, "rpc_profile_json_formatter_registry_ctor")
         object_table = self._elf_symbol_addr(elf_path, "rpc_object_table")
@@ -1354,7 +1359,8 @@ class S11FirmwarePatches(CompiledPayloadMixin):
 
     def _therapy_screen_style_auto(self, anchors):
         """Add raw TSS 3: Simple in CPAP, AutoSet and AutoSet for Her, otherwise Pressure."""
-        if "pressure_bar_registration_call" not in anchors:
+        if ("pressure_bar_registration_call" not in anchors or
+                not self._supports_compiled_payload(AS11_THERAPY_SCREEN_STYLE_PAYLOAD)):
             return False
         data, _, elf_path = self._load_versioned_payload(AS11_THERAPY_SCREEN_STYLE_PAYLOAD)
         register_call = self.asf.ptr_to_off(anchors["pressure_bar_registration_call"])
