@@ -83,10 +83,10 @@ from as11_rpc import (  # noqa: E402
 )
 from resmed_credentials import load_all_credentials  # noqa: E402
 from lib.as11_firmware import (  # noqa: E402
-    AS11_APCX_BLOCKS, AS11_BLOCK_NAMES, AS11_BOOTLOADERS, AS11_FLASH_BASE as FLASH_BASE,
+    AS11_APCX_BLOCKS, AS11_BLOCK_NAMES, AS11_FLASH_BASE as FLASH_BASE,
     AS11_FULL_IMAGE_SIZE as FULL_FLASH_SIZE, AS11_IMAGE_SIZES, AS11_LAYOUT,
     FGBL_KEY_DIR, Air11Integrity, Air11Verifier, as11_boot_id, as11_has_fgbl,
-    as11_integrity_error, as11_layout_for_fgbl, as11_layout_for_image,
+    as11_bootloader, as11_integrity_error, as11_layout_for_fgbl, as11_layout_for_image,
     as11_standalone_block, fgbl_public_key_sha256, load_fgbl_public_key,
 )
 from lib.as11_patch_versions import (  # noqa: E402
@@ -267,7 +267,7 @@ class CheckedPayload:
         """Select the running bootloader's key only when the update retains it."""
         if "FGBL" in self.checks:
             return self.checks
-        boot = AS11_BOOTLOADERS[bid]
+        boot = as11_bootloader(bid)
         checks = {}
         verifier = None
         for name, off, size in regions_in_payload(self.target):
@@ -1361,7 +1361,7 @@ def check_danger_ack(args, target: TargetRegion) -> None:
 
 def known_boot_id(identifier: str | None) -> str:
     bid = (identifier or "").removeprefix("SW04601.00.")
-    if bid not in AS11_BOOTLOADERS:
+    if as11_bootloader(bid) is None:
         raise SystemExit(f"cannot verify update for unknown device bootloader {identifier!r}")
     return bid
 
@@ -1389,7 +1389,7 @@ def verify_device_payload(bid: str, checked: CheckedPayload, *, skf: int | None 
                           allow_crc_mismatch: bool = False,
                           signatures: SignaturePolicy = SignaturePolicy.ENFORCE) -> None:
     target = checked.target
-    boot = AS11_BOOTLOADERS[bid]
+    boot = as11_bootloader(bid)
     if "FGBL" in target.blocks:
         image_id = checked.checks["FGBL"].boot_id
         if target.layout != boot.layout:
@@ -1397,7 +1397,7 @@ def verify_device_payload(bid: str, checked: CheckedPayload, *, skf: int | None 
         if bid != image_id:
             log.warning("replacing FGBL %s with %s", bid, image_id)
         if target.code == "FGBL":
-            incoming = AS11_BOOTLOADERS[image_id]
+            incoming = as11_bootloader(image_id)
             installed = [name for name in AS11_APCX_BLOCKS if name in incoming.signed_blocks]
             if installed:
                 log.warning("FGBL %s requires signed %s. The installed blocks cannot be verified "
@@ -1411,7 +1411,7 @@ def verify_device_payload(bid: str, checked: CheckedPayload, *, skf: int | None 
 def verify_device_update(t: Transport, checked: CheckedPayload, *, force: bool = False) -> tuple[str, int | None]:
     identifier = fetch_firmware_identifier(t, "BootloaderIdentifier")
     bid = known_boot_id(identifier)
-    boot = AS11_BOOTLOADERS[bid]
+    boot = as11_bootloader(bid)
     target = checked.target
     skf = None
     signatures = SignaturePolicy.ENFORCE
@@ -1523,7 +1523,7 @@ def cmd_service(args) -> int:
 
             target_region = service_flash.target
             bid = known_boot_id(client.info(timeout=args.timeout).fgbl_build_id)
-            enforced = bool(AS11_BOOTLOADERS[bid].signed_blocks)
+            enforced = bool(as11_bootloader(bid).signed_blocks)
             if enforced:
                 enforced = client.security_info(timeout=args.timeout).boot_signatures_enforced
             signatures = SignaturePolicy.ENFORCE
@@ -1864,7 +1864,7 @@ def reconstruct_image(data: bytes, info: dict, block: TargetRegion, base: bytes 
             missing.append((seg['index'], seg['flash_start'] + length, seg['flash_end']))
 
     if "FGBL" in target.blocks:
-        boot = AS11_BOOTLOADERS.get(as11_boot_id(image))
+        boot = as11_bootloader(as11_boot_id(image))
         if boot:
             target = replace(target, layout=boot.layout)
     block = replace(block, layout=target.layout)

@@ -73,6 +73,29 @@ AS11_BOOTLOADERS = {
         public_key_offset=0x5914),
 }
 
+OPENFGBL = Air11Bootloader(
+    bid_offset=0x4024, layout=AS11_LAYOUT,
+    crc_blocks=AS11_BLOCK_NAMES, signed_blocks=(),
+    accepts_fgbl_ota0005=True, supports_secure_area_handoff=False)
+
+
+def openfgbl_version(identifier):
+    """Parse the bootloader build ID, independent of the CAN service version."""
+    if not identifier:
+        return None
+    bid = identifier.removeprefix("SW04601.00.")
+    match = re.fullmatch(r"OpenFGBL (0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})", bid)
+    if not match or len(bid) > 16:
+        return None
+    version = tuple(map(int, match.groups()))
+    return version if max(version) <= 255 else None
+
+
+def as11_bootloader(bid):
+    if openfgbl_version(bid) is not None:
+        return OPENFGBL
+    return AS11_BOOTLOADERS.get(bid)
+
 
 def as11_has_fgbl(data):
     """Protected dumps have zero vectors. OTA extraction fills absent flash with 0xFF."""
@@ -83,8 +106,18 @@ def as11_has_fgbl(data):
 
 
 def as11_boot_id(data):
+    """Return the image identity used by tools and CAN INFO."""
     if not as11_has_fgbl(data):
         return None
+
+    offset = OPENFGBL.bid_offset
+    manifest = data[offset:offset + 12]
+    if manifest[:8] == b"OpenFGBL":
+        if len(manifest) != 12:
+            return None
+        bid = "OpenFGBL " + ".".join(map(str, manifest[8:11]))
+        return bid if openfgbl_version(bid) is not None else None
+
     unknown = None
     for offset in dict.fromkeys(boot.bid_offset for boot in AS11_BOOTLOADERS.values()):
         value = read_ascii_id(data, offset, AS11_BID_SIZE, padding=b"\xff")
@@ -98,9 +131,10 @@ def as11_boot_id(data):
 
 def as11_layout_for_fgbl(data):
     boot_id = as11_boot_id(data)
-    if boot_id not in AS11_BOOTLOADERS:
+    boot = as11_bootloader(boot_id)
+    if boot is None:
         raise ImageError(f"unsupported Air11 bootloader ID {boot_id!r}")
-    return boot_id, AS11_BOOTLOADERS[boot_id].layout
+    return boot_id, boot.layout
 
 
 def as11_layout_for_image(data):
@@ -116,32 +150,29 @@ def as11_layout_for_image(data):
 
 def as11_standalone_block(data):
     """Identify a standalone block independently of its CRC and signature."""
-    for boot in AS11_BOOTLOADERS.values():
-        layout = boot.layout
-        if len(data) == layout["CONF"][1]:
-            platform_id = struct.unpack_from("<I", data, 4)[0]
-            if platform_id == 46 and read_ascii_id(data, 0x18) == AS11_PLATFORM:
-                return "CONF", None, layout
-        for name in ("FGBL", "APPL"):
-            offset, size = layout[name]
-            if len(data) != size:
-                continue
-            stack, reset = struct.unpack_from("<II", data)
-            start = AS11_FLASH_BASE + offset
-            if not stack or stack % 4 or not (reset & 1) or not start <= reset < start + size:
-                continue
-            if name == "APPL":
-                return name, None, layout
-            bid, fgbl_layout = as11_layout_for_fgbl(data)
-            if fgbl_layout[name] == layout[name]:
-                return name, bid, fgbl_layout
+    if len(data) == AS11_LAYOUT["CONF"][1]:
+        platform_id = struct.unpack_from("<I", data, 4)[0]
+        if platform_id == 46 and read_ascii_id(data, 0x18) == AS11_PLATFORM:
+            return "CONF", None, AS11_LAYOUT
+
+    for name in ("FGBL", "APPL"):
+        offset, size = AS11_LAYOUT[name]
+        if len(data) != size:
+            continue
+        stack, reset = struct.unpack_from("<II", data)
+        start = AS11_FLASH_BASE + offset
+        if not stack or stack % 4 or not (reset & 1) or not start <= reset < start + size:
+            continue
+        if name == "FGBL":
+            return name, *as11_layout_for_fgbl(data)
+        return name, None, AS11_LAYOUT
     return None
 
 
 def as11_has_crc(name, boot_id):
     if not boot_id:
         return name in AS11_APCX_BLOCKS
-    return name in AS11_BOOTLOADERS[boot_id].crc_blocks
+    return name in as11_bootloader(boot_id).crc_blocks
 
 
 def fgbl_skf(digest):
@@ -207,7 +238,7 @@ class Air11Integrity:
 
     def signature_failed(self, name: str) -> bool:
         """Return whether this block failed a signature check required by its bootloader."""
-        boot = AS11_BOOTLOADERS.get(self.boot_id)
+        boot = as11_bootloader(self.boot_id)
         return boot is not None and name in boot.signed_blocks and not self.valid_signature
 
     def __str__(self):
@@ -233,7 +264,7 @@ class Air11Verifier:
 
     def __init__(self, boot_id, *, fgbl=None, skf=None, layout=AS11_LAYOUT):
         self.boot_id = boot_id
-        self.boot = AS11_BOOTLOADERS.get(boot_id)
+        self.boot = as11_bootloader(boot_id)
         self.layout = self.boot.layout if self.boot else layout
         self.keys = {}
         self.key_errors = []

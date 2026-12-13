@@ -45,6 +45,50 @@ const rpc_object_t airbreak_info_rpc_object
         .write_schema = airbreak_info_write_schema,
     };
 
+/* OpenFGBL copies its 12-byte manifest to ITCM before the ResMed boot-info area. */
+#define OPENFGBL_MANIFEST ((const volatile unsigned char *)0x0000fef0u)
+
+static int openfgbl_available(void *context)
+{
+    const volatile unsigned int *words = (const volatile unsigned int *)OPENFGBL_MANIFEST;
+    return words[0] == 0x6e65704f && words[1] == 0x4c424746;
+}
+
+static int openfgbl_write_version(void *context, void *encoder)
+{
+    unsigned char value[13];
+    unsigned char *p = value;
+    if (!openfgbl_available(context)) return 0;
+    *p++ = '"';
+    for (unsigned int i = 8; i < 11; ++i) {
+        unsigned int v = OPENFGBL_MANIFEST[i];
+        if (i != 8) *p++ = '.';
+        if (v >= 100) *p++ = '0' + v / 100;
+        if (v >= 10) *p++ = '0' + (v / 10) % 10;
+        *p++ = '0' + v % 10;
+    }
+    *p++ = '"';
+    const rpc_json_span_t span = {value, p};
+    return json_encoder_write_raw_span(context, encoder, &span);
+}
+
+static int openfgbl_write_schema(void *context, void *encoder)
+{
+    static const unsigned char schema[] = "{\"type\":\"string\",\"readOnly\":true}";
+    const rpc_json_span_t span = {schema, schema + sizeof(schema) - 1u};
+    return json_encoder_write_raw_span(context, encoder, &span);
+}
+
+const rpc_object_t openfgbl_version_rpc_object
+    __attribute__((used, section(".rodata.rpc_object"))) = {
+        .name = "OpenFgblVersion",
+        .name_length = sizeof("OpenFgblVersion") - 1u,
+        .dataitem_var_id = RPC_OBJECT_NO_DATAITEM,
+        .is_available = openfgbl_available,
+        .write_value = openfgbl_write_version,
+        .write_schema = openfgbl_write_schema,
+    };
+
 void __attribute__((section(".text.0.main")))
 start(void)
 {

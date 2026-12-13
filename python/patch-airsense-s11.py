@@ -22,7 +22,7 @@ import subprocess
 import sys
 
 from lib.as11_conf_discovery import discover_rpc_json_permission_count
-from lib.as11_firmware import S11Firmware
+from lib.as11_firmware import S11Firmware, openfgbl_version
 from lib.as11_patch_versions import AS11_FGBL_PATCH_VERSIONS, AS11_PATCH_VERSIONS
 from lib.compiled_payload import CompiledPayloadMixin, CompiledPayloadUnavailable
 from lib.patch_runner import (
@@ -376,6 +376,8 @@ class S11FirmwarePatches(CompiledPayloadMixin):
         """Allow modified FGBL, CONF, and APPL to boot under FGBL 2.1."""
         if not self.asf.has_fgbl:
             return PatchOutcome.skip("FGBL unavailable in input image")
+        if openfgbl_version(self.asf.bid) is not None:
+            return PatchOutcome.skip("stock bootloader patch does not apply to OpenFGBL")
         version = self._payload_version_key("FGBL")
         version_data = AS11_FGBL_PATCH_VERSIONS.get(version)
         if (version_data is None or self.asf.bid != version_data["bid"] or
@@ -390,6 +392,8 @@ class S11FirmwarePatches(CompiledPayloadMixin):
         """Allow OTA 0006 without sig on FGBL 2.1."""
         if not self.asf.has_fgbl:
             return PatchOutcome.skip("FGBL unavailable in input image")
+        if openfgbl_version(self.asf.bid) is not None:
+            return PatchOutcome.skip("stock bootloader patch does not apply to OpenFGBL")
         version = self._payload_version_key("FGBL")
         version_data = AS11_FGBL_PATCH_VERSIONS.get(version)
         if (version_data is None or self.asf.bid != version_data["bid"] or
@@ -404,6 +408,8 @@ class S11FirmwarePatches(CompiledPayloadMixin):
         """Add bootloader support for firmware dump and restore over CAN."""
         if not self.asf.has_fgbl:
             return PatchOutcome.skip("FGBL unavailable in input image")
+        if openfgbl_version(self.asf.bid) is not None:
+            return PatchOutcome.skip("stock bootloader patch does not apply to OpenFGBL")
         version = self._payload_version_key("FGBL")
         version_data = AS11_FGBL_PATCH_VERSIONS.get(version)
         if version_data is None or self.asf.bid != version_data["bid"]:
@@ -2478,6 +2484,7 @@ class S11FirmwarePatches(CompiledPayloadMixin):
         ver = self._payload_version_key()
         data, _payload_ver, elf_path = self._load_versioned_payload(AS11_AIRBREAK_INFO_PAYLOAD)
         rpc_object = self._elf_symbol_addr(elf_path, "airbreak_info_rpc_object")
+        version_object = self._elf_symbol_addr(elf_path, "openfgbl_version_rpc_object")
         manifest_addr = self._elf_symbol_addr(elf_path, "airbreak_info_json")
         manifest_capacity = self._elf_symbol_size(elf_path, "airbreak_info_json")
         manifest_length_addr = self._elf_symbol_addr(elf_path, "airbreak_info_json_length")
@@ -2496,6 +2503,7 @@ class S11FirmwarePatches(CompiledPayloadMixin):
 
         flash, _off = self._inject_payload(AS11_AIRBREAK_INFO_PAYLOAD, data)
         self.rpc_object_register(rpc_object, "AirbreakInfo")
+        self.rpc_object_register(version_object, "OpenFgblVersion")
         self.asf.patch(manifest, addr=manifest_addr - self.asf.FLASH_BASE, verbose=False)
         self.asf.write_u32(manifest_length_addr - self.asf.FLASH_BASE, len(manifest))
 

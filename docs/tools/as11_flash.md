@@ -346,8 +346,8 @@ Encrypted-BLE selectors are listed in
 ## Bootloader service
 
 The `service` command accesses bootloader storage over CAN or an AirCANnect
-TCP bridge. It requires `patch-fgbl-service`; see the
-[installation and entry guide](../guide/as11/service_dump.md).
+TCP bridge. OpenFGBL provides the service directly. Stock FGBL requires
+`patch-fgbl-service`; see the [installation and entry guide](../guide/as11/service_dump.md).
 
 | Command | Operation |
 |---------|-----------|
@@ -380,8 +380,9 @@ Direct CAN sends a continuous 1 Mbit/s entry burst with `INFO` probes every
 sequence at the bridge; its response handling is specified in the
 [TCP service protocol](../as11/bootloader_service_protocol.md#aircannect-tcp-transport).
 
-Manual entry holds Start/Stop during reset or power-on, or supplies the CAN
-burst; release the button or stop the burst when the status LED blinks.
+For manual entry, hold Start/Stop or send the CAN entry burst during reset
+or power-on. Release the button or stop the burst when the status LED starts
+alternating between white and green.
 
 ```sh
 as11_flash.py -d can:/dev/ttyACM0 service enter
@@ -395,7 +396,7 @@ service reset [--timeout SECONDS]
 ```
 
 `info` reports the service version and bootloader build ID without accessing
-storage; `reset` starts the normal application once Start/Stop is released.
+storage. Release Start/Stop before `reset` to request a normal boot.
 
 | Option | Meaning | Default |
 |--------|---------|---------|

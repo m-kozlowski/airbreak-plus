@@ -3,10 +3,11 @@
 `patch-airbreak-info` adds the read-only `AirbreakInfo` root to JSON RPC through
 the shared RPC dispatcher. It identifies the Airbreak build and
 describes changes whose runtime meaning is not represented by the stock
-firmware identity.
+firmware identity. It also adds `OpenFgblVersion`, which identifies an
+OpenFGBL bootloader.
 
-Query it with the normal `Get` method. `_SID` remains the source for the stock
-firmware identity:
+Query `AirbreakInfo` with the normal `Get` method. `_SID` remains the source
+for the stock firmware identity:
 
 ```bash
 ./python/as11_config.py -d can:/dev/ttyACM0 get AirbreakInfo _SID
@@ -48,3 +49,13 @@ The patcher uses `AIRBREAK_VERSION` when that environment variable is set.
 Otherwise it records `git describe --tags --always --dirty`; builds made
 without repository metadata use `unknown`. `builtAt` uses the current
 UTC time or `SOURCE_DATE_EPOCH` when reproducible build input is supplied.
+
+## Bootloader version
+
+OpenFGBL and stock FGBL 1.1.0 both supply the legacy version
+`1.1.0.736edbdfd` to APPL. To tell them apart, use `Get OpenFgblVersion`: it
+returns the running OpenFGBL version as a string, such as `"0.3.0"`.
+
+The object is available when the 12-byte manifest at ITCM `0x0000fef0`,
+immediately before the ResMed boot-info area, starts with `OpenFGBL`.
+The next three bytes give the major, minor and patch versions.
