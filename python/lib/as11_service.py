@@ -54,6 +54,8 @@ STATUS_NAMES = {
 TARGET_FGCB = 0x01
 TARGET_SPIN = 0x02
 TARGET_BKPS = 0x03
+TARGET_SRAM = 0x04
+TARGET_RTCB = 0x05
 
 FLASH_BASE = 0x08000000
 FLASH_SIZE = 0x00200000
@@ -62,6 +64,9 @@ FLASH_PROGRAM_SIZE = 32
 NOR_SIZE = 0x01000000
 NOR_ERASE_SIZE = 0x00010000
 BKPSRAM_SIZE = 0x00001000
+AXI_SRAM_BASE = 0x24000000
+AXI_SRAM_SIZE = 0x00080000
+RTC_BKP_COUNT = 32
 
 ISOTP_SINGLE_FRAME = 0x00
 ISOTP_FIRST_FRAME = 0x10
@@ -262,7 +267,8 @@ class _ServiceClient:
                   timeout: float = 5.0):
         done = 0
         while done < length:
-            if self._read_lz4_supported:
+            # The codec scratch buffer resides in AXI SRAM.
+            if target != TARGET_SRAM and self._read_lz4_supported:
                 chunk_length = min(MAX_LZ4_DATA, length - done)
                 try:
                     chunk = self._read_lz4(
@@ -294,7 +300,7 @@ class _ServiceClient:
     def write(self, target: int, offset: int, data: bytes, *,
               timeout: float = 5.0) -> None:
         data = bytes(data)
-        if self._write_lz4_supported and len(data) <= MAX_LZ4_DATA:
+        if target != TARGET_SRAM and self._write_lz4_supported and len(data) <= MAX_LZ4_DATA:
             encoded = _lz4_block.compress(
                 data, mode="fast", acceleration=1, store_size=False
             )

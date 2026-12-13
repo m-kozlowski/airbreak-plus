@@ -206,16 +206,22 @@ Protocol version 2 assigns these one-byte target IDs:
 | `FGCB` | `0x01` | absolute STM32 address |
 | `SPIN` | `0x02` | offset from start of SPI NOR |
 | `BKPS` | `0x03` | offset from start of backup SRAM |
-| reserved | `0x04..0xff` | none |
+| `SRAM` | `0x04` | absolute AXI SRAM address |
+| `RTCB` | `0x05` | byte offset from RTC_BKP0R |
+| reserved | `0x06..0xff` | none |
 
 The 0.10.0 implementation profile uses this geometry:
 
-| Property | `FGCB` | `SPIN` | `BKPS` |
-|----------|--------|--------|--------|
-| Start | `0x08000000` | `0x00000000` | `0x00000000` |
-| Size | `0x00200000` | `0x01000000` | `0x00001000` |
-| Erase unit | `0x20000` | `0x1000` or `0x10000` | none |
-| Program unit | 32 bytes | byte ranges, split at 256-byte pages | byte ranges |
+| Property | `FGCB` | `SPIN` | `BKPS` | `SRAM` | `RTCB` |
+|----------|--------|--------|--------|--------|--------|
+| Start | `0x08000000` | `0x00000000` | `0x00000000` | `0x24000000` | `0x00000000` |
+| Size | `0x00200000` | `0x01000000` | `0x00001000` | `0x00080000` | `0x00000080` |
+| Erase unit | `0x20000` | `0x1000` or `0x10000` | none | none | none |
+| Program unit | 32 bytes | byte ranges, split at 256-byte pages | byte ranges | byte ranges | 4 bytes |
+
+`RTCB` addresses 32 RTC backup registers, `BKP0R..BKP31R`, at physical
+addresses `0x58004050..0x580040CC`. Its offset and length must be multiples
+of four bytes.
 
 The internal-flash regions commonly used by clients are:
 
@@ -259,6 +265,7 @@ Request payload:
 
 The requested length MUST be between 1 and 4085 bytes. The response payload
 MUST contain exactly that many data bytes and no metadata.
+`RTCB` returns each register as a little-endian 32-bit value.
 
 ### ERASE (`0x04`)
 
@@ -275,7 +282,7 @@ For `FGCB`, one request MUST select exactly one aligned 128 KiB sector. For
 returning success, the service MUST read the selected range back and verify
 that every byte is `0xff`.
 
-`BKPS` does not support ERASE and returns `BadTarget`.
+`BKPS`, `SRAM`, and `RTCB` do not support ERASE and return `BadTarget`.
 
 The successful response payload MUST be empty.
 
@@ -292,13 +299,13 @@ Request payload:
 WRITE data MUST NOT exceed 4080 bytes. `FGCB` addresses and lengths
 MUST be multiples of 32, so its largest request contains 4064 data bytes.
 `SPIN` writes MAY cross page boundaries; the service splits them into physical
-page-program operations. `BKPS` accepts unaligned byte ranges and does not
-require an erase operation.
+page-program operations. `BKPS` and `SRAM` accept unaligned byte ranges and do
+not require an erase operation. `RTCB` accepts whole 32-bit register values.
 
 WRITE does not erase storage. Before programming `FGCB` or `SPIN`, the client
-MUST issue suitable ERASE commands. `BKPS` is overwritten directly. Before
-returning success, the service MUST read each written fragment back and compare
-it with the request.
+MUST issue suitable ERASE commands. `BKPS`, `SRAM`, and `RTCB` are overwritten directly.
+Before returning success, the service MUST read each written fragment back and
+compare it with the request.
 
 The successful response payload MUST be empty.
 
@@ -408,10 +415,11 @@ Command validation:
 | READ | length is zero or greater than 4085 | `BadLength` |
 | READ | target is unknown | `BadTarget` |
 | READ | requested range is outside the target | `RangeError` |
+| READ | `RTCB` offset or length is not 4-byte aligned | `RangeError` |
 | READ | SPI-NOR transfer fails | `ReadFailure` |
 | ERASE | payload size is not 9 bytes | `BadLength` |
 | ERASE | target is unknown | `BadTarget` |
-| ERASE | target is `BKPS` | `BadTarget` |
+| ERASE | target is `BKPS`, `SRAM`, or `RTCB` | `BadTarget` |
 | ERASE | requested range is outside the target | `RangeError` |
 | ERASE | `FGCB` length is not 128 KiB or address is not sector-aligned | `RangeError` |
 | ERASE | `FGCB` erase or erased-state verification fails | `EraseFailure` |
@@ -420,6 +428,7 @@ Command validation:
 | WRITE | payload contains no data or data exceeds 4080 bytes | `BadLength` |
 | WRITE | target is unknown | `BadTarget` |
 | WRITE | requested range is outside the target | `RangeError` |
+| WRITE | `RTCB` offset or data length is not 4-byte aligned | `RangeError` |
 | WRITE | `FGCB` address or data length is not 32-byte aligned | `RangeError` |
 | WRITE | storage programming or required readback fails | `WriteFailure` |
 | WRITE | readback data differs from request data | `VerifyFailure` |

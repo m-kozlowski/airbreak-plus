@@ -338,6 +338,8 @@ TCP bridge. It requires `patch-fgbl-service`; see the
 | `read-nor` / `write-nor` | Read/write physical NOR |
 | `ota-key` | Save the device-specific OTA key as 64 hexadecimal characters |
 | `read-bkpsram` / `write-bkpsram` | Read/write backup SRAM |
+| `read-sram` / `write-sram` | Read/write AXI SRAM |
+| `read-rtc-bkp` / `write-rtc-bkp` | Read/write RTC backup registers |
 
 ### enter
 
@@ -412,18 +414,21 @@ as11_flash.py -d can:/dev/ttyACM0 service flash --conf conf.bin --appl appl.bin
 service read-flash FILE [REGION | OFFSET LENGTH] [--enter] [OPTIONS]
 service read-nor FILE [VOLUME | OFFSET LENGTH] [--enter] [OPTIONS]
 service read-bkpsram FILE [OFFSET LENGTH] [--enter] [OPTIONS]
+service read-sram FILE [OFFSET LENGTH] [--enter] [OPTIONS]
 service ota-key FILE [--enter] [OPTIONS]
 ```
 
 `read-flash` reads internal STM32 flash, `read-nor` reads the physical SPI NOR,
-and `read-bkpsram` reads the 4 KiB battery-backed SRAM. Their default range is
-the complete target. `ota-key` reads just the key and writes a hex file for
-`--key-file`. All four commands require an output file `FILE`. `--enter` first
+`read-bkpsram` reads the 4 KiB battery-backed SRAM, and `read-sram` reads the
+512 KiB AXI SRAM. Their default range is the complete target. `ota-key` reads
+just the key and writes a hex file for `--key-file`. All read commands require
+an output file `FILE`. `--enter` first
 enters service mode as [enter](#enter) does, within a 30-second entry window;
 the service stays active after the read.
 `REGION` selects a named flash region. `OFFSET` and `LENGTH` select a byte
 range: flash uses absolute addresses from `0x08000000`; NOR and backup SRAM
-use zero-based offsets. Backup-SRAM offset zero corresponds to `0x38800000`.
+use zero-based offsets. Backup-SRAM offset zero corresponds to `0x38800000`;
+AXI SRAM uses absolute addresses starting at `0x24000000`.
 
 `VOLUME` selects `settings`, `datalog`, or `upgrade` (also `nor:0`, `nor:1`,
 or `nor:2`). The file contains only that physical volume, starting at file
@@ -451,6 +456,7 @@ as11_flash.py -d can:/dev/ttyACM0 service read-nor settings.bin settings
 service write-flash FILE [REGION | OFFSET LENGTH] [OPTIONS]
 service write-nor FILE [OFFSET LENGTH] [OPTIONS]
 service write-bkpsram FILE [OFFSET LENGTH] [OPTIONS]
+service write-sram FILE OFFSET LENGTH [OPTIONS]
 ```
 
 `write-flash` and `write-nor` erase the selected storage units, program them,
@@ -462,6 +468,9 @@ Ranges must align to the storage erase unit: 128 KiB for internal flash and
 
 `write-bkpsram` writes backup SRAM directly and verifies it without erase. Its
 offset is relative to `0x38800000`; without a range it writes all 4096 bytes.
+`write-sram` writes the selected AXI SRAM range directly and verifies it without
+erase. The range is required. Writing memory used by the running service can
+interrupt the connection before verification completes.
 
 For a named flash region or numeric range, the input may contain either that
 range alone or the complete 2 MiB internal-flash image. A numeric SPI-NOR range
@@ -472,10 +481,25 @@ as11_flash.py -d can:/dev/ttyACM0 service write-flash flash.bin APPL
 as11_flash.py -d can:/dev/ttyACM0 service write-bkpsram bkpsram.bin
 ```
 
+### RTC backup registers
+
+```text
+service read-rtc-bkp [INDEX] [--enter] [OPTIONS]
+service write-rtc-bkp INDEX VALUE [OPTIONS]
+```
+
+`INDEX` is `0..31` or a register name such as `BKP3R`. Without an index,
+`read-rtc-bkp` prints all 32 values. `VALUE` is an unsigned 32-bit integer in
+decimal or `0x`-prefixed hexadecimal. Writes are verified by the service.
+
+```sh
+as11_flash.py -d can:/dev/ttyACM0 service read-rtc-bkp BKP3R
+```
+
 ### Transport options
 
-Reads and writes use LZ4 compression automatically when the Python `lz4`
-module and service support it; other transfers use uncompressed blocks.
+Storage reads and writes use LZ4 compression when the Python `lz4` module and
+service support it. AXI SRAM transfers use uncompressed blocks.
 
 | Option | Meaning | Default |
 |--------|---------|---------|
@@ -489,8 +513,8 @@ block size. Device flow control and framing are specified in the
 ## Output
 
 Text identity, container, validation, and transfer reports. Transport logs and
-errors go to stderr. `build`, `--save-abc`, and `service read-*` write binary
-files; failed service reads leave partial output at the requested path.
+errors go to stderr. `build`, `--save-abc`, and service storage reads write binary
+files; failed storage reads leave partial output at the requested path.
 
 ## Environment
 

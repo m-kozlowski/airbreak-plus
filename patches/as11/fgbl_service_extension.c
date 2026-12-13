@@ -100,6 +100,8 @@ extern int sram_flash_writer_flush_partial(void *writer);
 #define SERVICE_TARGET_FGCB 0x01u
 #define SERVICE_TARGET_SPIN 0x02u
 #define SERVICE_TARGET_BKPS 0x03u
+#define SERVICE_TARGET_SRAM 0x04u
+#define SERVICE_TARGET_RTCB 0x05u
 
 /* ISO-TP framing over classic CAN. */
 #define ISOTP_TYPE_MASK 0xF0u
@@ -157,6 +159,10 @@ extern int sram_flash_writer_flush_partial(void *writer);
 
 #define BKPSRAM_BASE 0x38800000u
 #define BKPSRAM_SIZE 0x00001000u
+#define AXI_SRAM_BASE 0x24000000u
+#define AXI_SRAM_SIZE 0x00080000u
+#define RTC_BKP0R 0x58004050u
+#define RTC_BKP_SIZE 0x00000080u
 
 /* Current STM32H7 flash options. SCAR bounds are inclusive 256-byte pages. */
 #define FLASH_OPTSR_CUR 0x5200201Cu
@@ -176,9 +182,11 @@ extern int sram_flash_writer_flush_partial(void *writer);
 #define RCC_D2CCIP1R 0x58024450u
 #define RCC_AHB4ENR  0x580244E0u
 #define RCC_APB1HENR 0x580244ECu
+#define RCC_APB4ENR  0x580244F4u
 #define RCC_GPIOAEN  (1u << 0)
 #define RCC_BKPRAMEN (1u << 28)
 #define RCC_FDCANEN  (1u << 8)
+#define RCC_RTCAPBEN (1u << 16)
 #define RCC_FDCANSEL_MASK 0x30000000u
 
 #define PWR_CR1 0x58024800u
@@ -300,6 +308,14 @@ static u32 get_u32_le(const u8 *data)
            ((u32)data[2] << 16) | ((u32)data[3] << 24);
 }
 
+static void put_u32_le(u8 *data, u32 value)
+{
+    data[0] = (u8)value;
+    data[1] = (u8)(value >> 8);
+    data[2] = (u8)(value >> 16);
+    data[3] = (u8)(value >> 24);
+}
+
 static void put_u16_le(u8 *data, u16 value)
 {
     data[0] = (u8)value;
@@ -327,6 +343,15 @@ static u8 target_range_status(u8 target, u32 offset, u32 length)
     }
     if (target == SERVICE_TARGET_BKPS) {
         return range_ok(offset, length, 0u, BKPSRAM_SIZE) ?
+            SERVICE_STATUS_OK : SERVICE_STATUS_RANGE_ERROR;
+    }
+    if (target == SERVICE_TARGET_SRAM) {
+        return range_ok(offset, length, AXI_SRAM_BASE, AXI_SRAM_SIZE) ?
+            SERVICE_STATUS_OK : SERVICE_STATUS_RANGE_ERROR;
+    }
+    if (target == SERVICE_TARGET_RTCB) {
+        return ((offset | length) & 3u) == 0u &&
+               range_ok(offset, length, 0u, RTC_BKP_SIZE) ?
             SERVICE_STATUS_OK : SERVICE_STATUS_RANGE_ERROR;
     }
     return SERVICE_STATUS_BAD_TARGET;
@@ -1003,11 +1028,62 @@ static int backup_sram_write(u32 offset, const u8 *source, u32 length)
     return result;
 }
 
+static void rtc_bkp_read(u32 offset, u8 *destination, u32 length)
+{
+    u32 apb4enr = REG32(RCC_APB4ENR);
+    u32 i;
+
+    REG32(RCC_APB4ENR) = apb4enr | RCC_RTCAPBEN;
+    (void)REG32(RCC_APB4ENR);
+    barrier();
+    for (i = 0u; i != length; i += 4u) {
+        put_u32_le(destination + i, REG32(RTC_BKP0R + offset + i));
+    }
+    REG32(RCC_APB4ENR) = apb4enr;
+    (void)REG32(RCC_APB4ENR);
+}
+
+/* RTC_BKPxR needs DBP, but is exempt from RTC_WPR protection. */
+static int rtc_bkp_write(u32 offset, const u8 *source, u32 length)
+{
+    u32 apb4enr = REG32(RCC_APB4ENR);
+    u32 pwr_cr1 = REG32(PWR_CR1);
+    u32 i;
+    int result = 1;
+
+    REG32(RCC_APB4ENR) = apb4enr | RCC_RTCAPBEN;
+    REG32(PWR_CR1) = pwr_cr1 | PWR_CR1_DBP;
+    (void)REG32(RCC_APB4ENR);
+    (void)REG32(PWR_CR1);
+    barrier();
+    for (i = 0u; i != length; i += 4u) {
+        REG32(RTC_BKP0R + offset + i) = get_u32_le(source + i);
+    }
+    barrier();
+    for (i = 0u; i != length; i += 4u) {
+        if (REG32(RTC_BKP0R + offset + i) != get_u32_le(source + i)) {
+            result = -1;
+            break;
+        }
+    }
+    REG32(PWR_CR1) = pwr_cr1;
+    REG32(RCC_APB4ENR) = apb4enr;
+    (void)REG32(RCC_APB4ENR);
+    return result;
+}
+
 static int storage_read(u8 target, u32 offset, u8 *destination, u32 length)
 {
     u32 i;
 
-    if (target == SERVICE_TARGET_FGCB) {
+    if (target == SERVICE_TARGET_SRAM &&
+        (u32)destination > offset && (u32)destination - offset < length) {
+        for (i = length; i != 0u; --i) {
+            destination[i - 1u] = *(volatile const u8 *)(offset + i - 1u);
+        }
+        return 1;
+    }
+    if (target == SERVICE_TARGET_FGCB || target == SERVICE_TARGET_SRAM) {
         for (i = 0u; i != length; ++i) {
             destination[i] = *(volatile const u8 *)(offset + i);
         }
@@ -1015,6 +1091,10 @@ static int storage_read(u8 target, u32 offset, u8 *destination, u32 length)
     }
     if (target == SERVICE_TARGET_BKPS) {
         backup_sram_read(offset, destination, length);
+        return 1;
+    }
+    if (target == SERVICE_TARGET_RTCB) {
+        rtc_bkp_read(offset, destination, length);
         return 1;
     }
     return nor_read_range(offset, destination, length);
@@ -1029,6 +1109,26 @@ static int storage_write(u8 target, u32 offset,
     }
     if (target == SERVICE_TARGET_BKPS) {
         return backup_sram_write(offset, source, length);
+    }
+    if (target == SERVICE_TARGET_RTCB) {
+        return rtc_bkp_write(offset, source, length);
+    }
+    if (target == SERVICE_TARGET_SRAM) {
+        u32 i;
+        u32 source_address = (u32)source;
+        if (offset < source_address + length && source_address < offset + length) {
+            return 0;
+        }
+        for (i = 0u; i != length; ++i) {
+            *(volatile u8 *)(offset + i) = source[i];
+        }
+        barrier();
+        for (i = 0u; i != length; ++i) {
+            if (*(volatile const u8 *)(offset + i) != source[i]) {
+                return -1;
+            }
+        }
+        return 1;
     }
     return nor_write_range(offset, source, length);
 }
@@ -1093,7 +1193,8 @@ static void handle_erase_request(const u8 *request, const u8 *payload,
         send_error(request, status);
         return;
     }
-    if (target == SERVICE_TARGET_BKPS) {
+    if (target == SERVICE_TARGET_BKPS || target == SERVICE_TARGET_SRAM ||
+        target == SERVICE_TARGET_RTCB) {
         send_error(request, SERVICE_STATUS_BAD_TARGET);
         return;
     }

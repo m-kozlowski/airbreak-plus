@@ -1037,6 +1037,8 @@ def build_service_client(args):
 
 def _service_storage(kind: str):
     from as11_service import (
+        AXI_SRAM_BASE,
+        AXI_SRAM_SIZE,
         BKPSRAM_SIZE,
         FLASH_BASE,
         FLASH_ERASE_SIZE,
@@ -1046,6 +1048,7 @@ def _service_storage(kind: str):
         NOR_SIZE,
         TARGET_BKPS,
         TARGET_FGCB,
+        TARGET_SRAM,
         TARGET_SPIN,
     )
 
@@ -1056,7 +1059,11 @@ def _service_storage(kind: str):
         )
     if kind == "nor":
         return TARGET_SPIN, "SPIN", 0, NOR_SIZE, NOR_ERASE_SIZE, 1
-    return TARGET_BKPS, "BKPS", 0, BKPSRAM_SIZE, 0, 1
+    if kind == "bkpsram":
+        return TARGET_BKPS, "BKPS", 0, BKPSRAM_SIZE, 0, 1
+    if kind == "sram":
+        return TARGET_SRAM, "SRAM", AXI_SRAM_BASE, AXI_SRAM_SIZE, 0, 1
+    raise ValueError(f"unknown service storage kind: {kind}")
 
 
 def _service_range(kind: str, selection: list[str], *, read: bool = False):
@@ -1531,7 +1538,25 @@ def cmd_service(args) -> int:
             print(f"Saved OTA key to {args.file}")
             return 0
 
-        if args.service_cmd in ("read-flash", "read-nor", "read-bkpsram"):
+        if args.service_cmd == "read-rtc-bkp":
+            from as11_service import RTC_BKP_COUNT, TARGET_RTCB
+
+            start = 0 if args.index is None else args.index
+            count = RTC_BKP_COUNT if args.index is None else 1
+            data = client.read(TARGET_RTCB, start * 4, count * 4, timeout=args.timeout)
+            for position in range(count):
+                value = int.from_bytes(data[position * 4:position * 4 + 4], "little")
+                print(f"BKP{start + position}R: 0x{value:08X}")
+            return 0
+
+        if args.service_cmd == "write-rtc-bkp":
+            from as11_service import TARGET_RTCB
+
+            client.write(TARGET_RTCB, args.index * 4, args.value.to_bytes(4, "little"), timeout=args.timeout)
+            print(f"BKP{args.index}R: 0x{args.value:08X}")
+            return 0
+
+        if args.service_cmd in ("read-flash", "read-nor", "read-bkpsram", "read-sram"):
             (target, target_name, offset, length, _target_start, _target_size,
              _erase_size, _program_size) = _service_range(
                 args.service_cmd.removeprefix("read-"), args.selection, read=True
@@ -1542,7 +1567,7 @@ def cmd_service(args) -> int:
             )
             return 0
 
-        if args.service_cmd in ("write-flash", "write-nor", "write-bkpsram"):
+        if args.service_cmd in ("write-flash", "write-nor", "write-bkpsram", "write-sram"):
             from as11_service import MAX_WRITE_DATA
 
             (target, target_name, offset, length, target_start, target_size,
@@ -2227,6 +2252,15 @@ def _service_length(text: str) -> int:
     return value
 
 
+def _service_bkp_index(text: str) -> int:
+    match = re.fullmatch(r"BKP(\d{1,2})R", text, re.IGNORECASE)
+    index = int(match.group(1)) if match else _service_u32(text)
+    from as11_service import RTC_BKP_COUNT
+    if index >= RTC_BKP_COUNT:
+        raise argparse.ArgumentTypeError(f"backup register index must be 0..{RTC_BKP_COUNT - 1}")
+    return index
+
+
 def _service_block_size(text: str) -> int:
     try:
         value = int(text, 0)
@@ -2404,10 +2438,27 @@ def main(argv=None) -> int:
     )
     p_s_flash.add_argument("--force", action="store_true", help=_FORCE_FLASH_HELP)
 
+    p_s_bkp_read = service_sub.add_parser("read-rtc-bkp", help="show RTC backup register values")
+    _add_device_args(p_s_bkp_read, show_help=False)
+    _add_service_link_args(p_s_bkp_read, defaults=False)
+    p_s_bkp_read.add_argument("index", nargs="?", type=_service_bkp_index,
+                              metavar="INDEX", help="0..31 or BKP3R; omit to read all")
+    p_s_bkp_read.add_argument("--enter", action="store_true",
+                              help="enter service mode first, as service enter does")
+
+    p_s_bkp_write = service_sub.add_parser("write-rtc-bkp", help="write one RTC backup register")
+    _add_device_args(p_s_bkp_write, show_help=False)
+    _add_service_link_args(p_s_bkp_write, defaults=False)
+    p_s_bkp_write.add_argument("index", type=_service_bkp_index, metavar="INDEX",
+                               help="0..31 or BKP3R")
+    p_s_bkp_write.add_argument("value", type=_service_u32, metavar="VALUE",
+                               help="unsigned 32-bit value, decimal or 0x-prefixed hex")
+
     for command, selection_help in (
             ("read-flash", "optional REGION or absolute OFFSET LENGTH"),
             ("read-nor", "optional VOLUME (settings, datalog, upgrade, nor:N) or physical OFFSET LENGTH"),
             ("read-bkpsram", "optional OFFSET LENGTH"),
+            ("read-sram", "optional absolute OFFSET LENGTH"),
             ("ota-key", None)):
         p_s_read = service_sub.add_parser(
             command, help="save the device OTA key as hex" if command == "ota-key" else "read storage to a raw file"
@@ -2428,7 +2479,8 @@ def main(argv=None) -> int:
     for command, selection_help in (
             ("write-flash", "optional REGION or absolute OFFSET LENGTH"),
             ("write-nor", "optional physical OFFSET LENGTH"),
-            ("write-bkpsram", "optional OFFSET LENGTH")):
+            ("write-bkpsram", "optional OFFSET LENGTH"),
+            ("write-sram", "absolute OFFSET LENGTH")):
         p_s_write = service_sub.add_parser(
             command, help="write storage from a raw file"
         )
@@ -2436,8 +2488,9 @@ def main(argv=None) -> int:
         _add_service_link_args(p_s_write, defaults=False)
         p_s_write.add_argument("file", help="input file")
         p_s_write.add_argument(
-            "selection", nargs="*", metavar="RANGE",
-            help=f"{selection_help}; omit for the complete target",
+            "selection", nargs=2 if command == "write-sram" else "*", metavar="RANGE",
+            help=(selection_help if command == "write-sram" else
+                  f"{selection_help}; omit for the complete target"),
         )
     p_s.set_defaults(func=cmd_service)
 
