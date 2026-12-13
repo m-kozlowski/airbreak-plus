@@ -54,6 +54,7 @@ import re
 import sys
 import time
 from dataclasses import dataclass, field, replace
+from enum import Enum, auto
 from pathlib import Path
 
 
@@ -99,7 +100,12 @@ from lib.firmware_io import ImageError, block_crc, paths_alias, read_file, write
 log = logging.getLogger("as11.flash")
 
 
-_FORCE_FLASH_HELP = "allow a block CRC16 mismatch if the device will boot with FGBL 1.1.0"
+_FORCE_CRC_HELP = "allow a block CRC16 mismatch"
+_FORCE_OTA_HELP = (
+    _FORCE_CRC_HELP + ". When retaining FGBL, treat local CONF/APPL signature failures as warnings. "
+    "Stock FGBL 2.1 checks signatures after programming and may fail to boot."
+)
+_FORCE_CONTAINER_HELP = _FORCE_OTA_HELP + " Also treat selected container errors, including CRC32 mismatches, as warnings."
 
 
 MAGIC          = b"OTA!"
@@ -1360,19 +1366,28 @@ def known_boot_id(identifier: str | None) -> str:
     return bid
 
 
-def require_integrity(checks: dict[str, Air11Integrity], *, force: bool, label: str,
-                      building: bool = False, allow_unsigned: bool = False) -> None:
-    """File builds may retain a bad CRC. Device writes follow the resulting bootloader's policy."""
+class SignaturePolicy(Enum):
+    ENFORCE = auto()
+    WARN = auto()
+    IGNORE = auto()
+
+
+def require_integrity(checks: dict[str, Air11Integrity], *, label: str, allow_crc_mismatch: bool = False,
+                      signatures: SignaturePolicy = SignaturePolicy.ENFORCE) -> None:
+    """Check block CRC16 and signature requirements independently."""
+    allow_unsigned = signatures in (SignaturePolicy.WARN, SignaturePolicy.IGNORE)
     for name, result in checks.items():
-        boot = AS11_BOOTLOADERS.get(result.boot_id)
-        allow_bad_crc = force and (building or boot is None or boot.allow_crc_override)
-        if error := as11_integrity_error(name, result, allow_crc_mismatch=allow_bad_crc,
+        if error := as11_integrity_error(name, result, allow_crc_mismatch=allow_crc_mismatch,
                                          allow_unsigned=allow_unsigned):
             raise SystemExit(f"{label}: {error}")
+        if signatures is SignaturePolicy.WARN and result.signature_failed(name):
+            log.warning("--force: %s signature unverified (%s). Stock FGBL 2.1 checks signatures "
+                        "after programming and may fail to boot.", name, result)
 
 
-def verify_device_payload(bid: str, checked: CheckedPayload, *, force: bool, skf: int | None = None,
-                          service_signatures_required: bool | None = None) -> None:
+def verify_device_payload(bid: str, checked: CheckedPayload, *, skf: int | None = None,
+                          allow_crc_mismatch: bool = False,
+                          signatures: SignaturePolicy = SignaturePolicy.ENFORCE) -> None:
     target = checked.target
     boot = AS11_BOOTLOADERS[bid]
     if "FGBL" in target.blocks:
@@ -1389,10 +1404,8 @@ def verify_device_payload(bid: str, checked: CheckedPayload, *, force: bool, skf
                             "from an FGBL-only image.", image_id, " and ".join(installed))
     elif any(target.layout[name] != boot.layout[name] for name in target.blocks):
         raise SystemExit(f"{target.code}: flash layout mismatch for device bootloader {bid}")
-    allow_unsigned = service_signatures_required is False and (
-        "FGBL" not in target.blocks or checked.has_boot_signature_bypass())
-    require_integrity(checked.checks_for_device(bid, skf), force=force, label=target.code,
-                      allow_unsigned=allow_unsigned)
+    require_integrity(checked.checks_for_device(bid, skf), label=target.code,
+                      allow_crc_mismatch=allow_crc_mismatch, signatures=signatures)
 
 
 def verify_device_update(t: Transport, checked: CheckedPayload, *, force: bool = False) -> tuple[str, int | None]:
@@ -1401,23 +1414,24 @@ def verify_device_update(t: Transport, checked: CheckedPayload, *, force: bool =
     boot = AS11_BOOTLOADERS[bid]
     target = checked.target
     skf = None
+    signatures = SignaturePolicy.ENFORCE
     if "FGBL" in target.blocks:
         if not boot.accepts_fgbl_ota0005:
             raise SystemExit(f"FGBL {bid} does not accept {target.code} in OTA!0005")
     elif any(name in boot.signed_blocks for name in target.blocks):
         skf = fetch_fg_security_fingerprint(t, for_descriptor=False)
-    verify_device_payload(bid, checked, force=force, skf=skf)
+        if force:
+            signatures = SignaturePolicy.WARN
+    verify_device_payload(bid, checked, skf=skf, allow_crc_mismatch=force, signatures=signatures)
     return identifier, skf
 
 
-def prepare_payload(args, target: TargetRegion) -> CheckedPayload:
+def prepare_payload(args, target: TargetRegion, *, signatures: SignaturePolicy = SignaturePolicy.ENFORCE) -> CheckedPayload:
     target, payload = load_payload(args, target)
     checked = check_payload(payload, target, fix_crc=args.fix_crc)
     for name, result in checked.checks.items():
         print(f"  {name}: {result}")
-    defer_service_signature_check = args.cmd == "service" and args.service_cmd == "flash"
-    require_integrity(checked.checks, force=args.force, label="input image", building=args.cmd == "build",
-                      allow_unsigned=defer_service_signature_check)
+    require_integrity(checked.checks, label="input image", allow_crc_mismatch=args.force, signatures=signatures)
     return checked
 
 
@@ -1481,7 +1495,8 @@ def cmd_service(args) -> int:
     if args.service_cmd == "flash":
         target = resolve_target_from_args(args)
         check_danger_ack(args, target)
-        service_flash = prepare_payload(args, target)
+        # Decide the signature policy once the running service reports its state.
+        service_flash = prepare_payload(args, target, signatures=SignaturePolicy.IGNORE)
 
     if args.service_cmd in ("enter", "flash") or getattr(args, "enter", False):
         entry_timeout = args.timeout if args.service_cmd == "enter" else 30.0
@@ -1508,11 +1523,15 @@ def cmd_service(args) -> int:
 
             target_region = service_flash.target
             bid = known_boot_id(client.info(timeout=args.timeout).fgbl_build_id)
-            signed_required = bool(AS11_BOOTLOADERS[bid].signed_blocks)
-            if signed_required:
-                signed_required = client.security_info(timeout=args.timeout).boot_signatures_enforced
-            verify_device_payload(bid, service_flash, force=args.force,
-                                  service_signatures_required=signed_required)
+            enforced = bool(AS11_BOOTLOADERS[bid].signed_blocks)
+            if enforced:
+                enforced = client.security_info(timeout=args.timeout).boot_signatures_enforced
+            signatures = SignaturePolicy.ENFORCE
+            if enforced is False and (
+                "FGBL" not in target_region.blocks or service_flash.has_boot_signature_bypass()
+            ):
+                signatures = SignaturePolicy.IGNORE
+            verify_device_payload(bid, service_flash, allow_crc_mismatch=args.force, signatures=signatures)
             (service_target, _target_name, target_start, target_size,
              erase_size, program_size) = _service_storage("flash")
             _service_write(
@@ -1984,10 +2003,12 @@ def apply_input(args) -> tuple[str, bytes, CheckedPayload | None]:
     if has_abc_file == has_hash:
         raise SystemExit("pass either an .abc file or --hash")
     if has_hash:
+        if args.force:
+            raise SystemExit("apply --force requires an .abc file")
         return (*parse_sha256_arg(args.hash, "--hash"), None)
 
     data, info = read_container(args.file)
-    checked = validate_container(data, info, args.file, force=False)
+    checked = validate_container(data, info, args.file, force=args.force)
     digest = hashlib.sha256(data).digest()
     return digest.hex().upper(), digest, checked
 
@@ -2025,7 +2046,7 @@ def cmd_apply(args) -> int:
     t = build_transport_for_flash(args)
     with t:
         if checked is not None:
-            verify_device_update(t, checked)
+            verify_device_update(t, checked, force=args.force)
         phase_apply(t,
                     file_hash=file_hash,
                     file_hash_bytes=file_hash_bytes,
@@ -2060,7 +2081,12 @@ def validate_container(data: bytes, info: dict, path: str, *, force: bool) -> Ch
         warn_or_fail("descriptor rest CRC mismatch")
     if not info["descriptor_crc_ok"]:
         warn_or_fail("descriptor CRC mismatch")
-    require_integrity(checked.checks, force=force, label=path)
+    require_integrity(checked.checks, label=path, allow_crc_mismatch=force)
+    for name, result in checked.checks.items():
+        if result.crc and not result.crc[2]:
+            log.warning("--force: %s CRC16 mismatch (%s)", name, result)
+        elif result.signature_errors:
+            log.warning("%s: %s", name, result)
     return checked
 
 
@@ -2072,8 +2098,6 @@ def report_dry_run(checked: CheckedPayload) -> None:
             print("The installed CONF and APPL are unavailable for verification.")
     else:
         print("Device checks pending: installed bootloader ID, flash layout and required signing key (SKF).")
-        if any(result.crc and not result.crc[2] for result in checked.checks.values()):
-            print("The installed bootloader determines whether --force can accept the CRC16 mismatch.")
 
 
 def report_flash_container(args, target: TargetRegion, abc: bytes) -> None:
@@ -2107,9 +2131,6 @@ def cmd_upload(args) -> int:
         report_dry_run(checked)
         return 0
 
-    for name, result in checked.checks.items():
-        if result.signature_errors or (result.crc and not result.crc[2]):
-            log.warning("%s: %s", name, result)
     return run_upload(args, checked, apply_mode=apply_mode, abc=abc)
 
 
@@ -2336,8 +2357,7 @@ def main(argv=None) -> int:
     p_b.add_argument("-o", "--output", required=True,
                      help="output .abc path")
     p_b.add_argument("--force", action="store_true",
-                     help="build the .abc file despite a block CRC16 mismatch. "
-                          "Use --fix-crc to recalculate block checksums.")
+                     help=_FORCE_CRC_HELP + ". Use --fix-crc to recalculate block checksums.")
     p_b.set_defaults(func=cmd_build)
 
     # info
@@ -2364,9 +2384,7 @@ def main(argv=None) -> int:
     _add_device_args(p_u, show_help=False)
     p_u.add_argument("file", help=".abc file to upload")
     _add_upload_args(p_u)
-    p_u.add_argument("--force", action="store_true",
-                     help=_FORCE_FLASH_HELP + ". Also treat selected container errors, "
-                          "including CRC32 mismatches, as warnings.")
+    p_u.add_argument("--force", action="store_true", help=_FORCE_CONTAINER_HELP)
     p_u.set_defaults(func=cmd_upload)
 
     # apply only
@@ -2377,6 +2395,7 @@ def main(argv=None) -> int:
                      help="matching .abc file; SHA-256 is computed locally")
     p_a.add_argument("--hash", metavar="HEX64",
                      help="SHA-256 reported by the earlier upload/flash run")
+    p_a.add_argument("--force", action="store_true", help="with an .abc file, " + _FORCE_CONTAINER_HELP)
     _add_apply_args(p_a)
     p_a.set_defaults(func=cmd_apply)
 
@@ -2397,7 +2416,7 @@ def main(argv=None) -> int:
     p_f.add_argument("--save-abc", metavar="PATH",
                      help="also write the built .abc to this path")
     _add_upload_args(p_f)
-    p_f.add_argument("--force", action="store_true", help=_FORCE_FLASH_HELP)
+    p_f.add_argument("--force", action="store_true", help=_FORCE_OTA_HELP)
     p_f.set_defaults(func=cmd_flash)
 
     # Bootloader service mode
@@ -2449,7 +2468,7 @@ def main(argv=None) -> int:
         help="recompute and patch CRC16-CCITT footers in memory before "
              "programming",
     )
-    p_s_flash.add_argument("--force", action="store_true", help=_FORCE_FLASH_HELP)
+    p_s_flash.add_argument("--force", action="store_true", help=_FORCE_CRC_HELP)
 
     p_s_bkp_read = service_sub.add_parser("read-rtc-bkp", help="show RTC backup register values")
     _add_device_args(p_s_bkp_read, show_help=False)

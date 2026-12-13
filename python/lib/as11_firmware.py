@@ -48,7 +48,6 @@ class Air11Bootloader:
     accepts_fgbl_ota0005: bool
     supports_secure_area_handoff: bool
     public_key_offset: int | None = None
-    allow_crc_override: bool = False
 
     def public_key_sha256(self, fgbl):
         """Check the stored digest of the RSA modulus and exponent in FGBL."""
@@ -66,13 +65,12 @@ AS11_BOOTLOADERS = {
     "1.1.0.736edbdfd": Air11Bootloader(
         bid_offset=0x4000, layout=AS11_LAYOUT,
         crc_blocks=AS11_BLOCK_NAMES, signed_blocks=(),
-        accepts_fgbl_ota0005=True, supports_secure_area_handoff=False,
-        allow_crc_override=True),
+        accepts_fgbl_ota0005=True, supports_secure_area_handoff=False),
     "2.1.0.8046cc2bd": Air11Bootloader(
         bid_offset=0x6B04, layout=AS11_LAYOUT,
         crc_blocks=AS11_APCX_BLOCKS, signed_blocks=AS11_BLOCK_NAMES,
         accepts_fgbl_ota0005=False, supports_secure_area_handoff=True,
-        public_key_offset=0x5914, allow_crc_override=False),
+        public_key_offset=0x5914),
 }
 
 
@@ -202,6 +200,16 @@ class Air11Integrity:
     signatures: dict[int, bool]
     signature_errors: tuple[str, ...] = ()
 
+    @property
+    def valid_signature(self) -> bool:
+        """A known FGBL selects exactly one trusted key for this block."""
+        return not self.signature_errors and len(self.signatures) == 1 and all(self.signatures.values())
+
+    def signature_failed(self, name: str) -> bool:
+        """Return whether this block failed a signature check required by its bootloader."""
+        boot = AS11_BOOTLOADERS.get(self.boot_id)
+        return boot is not None and name in boot.signed_blocks and not self.valid_signature
+
     def __str__(self):
         checks = []
         if self.crc:
@@ -285,11 +293,8 @@ class Air11Verifier:
 def as11_integrity_error(name: str, result: Air11Integrity, *, allow_crc_mismatch=False,
                          allow_unsigned=False) -> str | None:
     """Check a block against the integrity requirements of its selected FGBL."""
-    boot = AS11_BOOTLOADERS.get(result.boot_id)
-    if boot and name in boot.signed_blocks and not allow_unsigned:
-        # A known FGBL selects exactly one trusted key.
-        if result.signature_errors or len(result.signatures) != 1 or not all(result.signatures.values()):
-            return f"{name}: FGBL {result.boot_id} requires a valid signature. {result}"
+    if not allow_unsigned and result.signature_failed(name):
+        return f"{name}: FGBL {result.boot_id} requires a valid signature. {result}"
     if result.crc and not result.crc[2] and not allow_crc_mismatch:
         return f"{name} CRC mismatch: {result}"
     return None

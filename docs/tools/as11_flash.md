@@ -94,12 +94,30 @@ bridge, default port `39011`. See [connection syntax](as11_config.md#connection)
 | `--fgbl-appl-fingerprint U32` | `build`, `flash` | Override FGBL/APPL compatibility fingerprint |
 | `--fg-security-fingerprint U32` | `build`, `flash` | Select the FGBL public-key digest by `_SKF`; queried live, zero offline |
 | `--fix-crc` | `build`, `flash` | Repair input CRC footers in memory |
-| `--force` | `build`, `flash`, `upload` | Override local validation failures |
+| `--force` | `build`, `flash`, `upload`, `apply ABC` | Allow the local validation failures listed below |
 | `--dry-run` | `flash`, `upload` | Validate and preview the plan offline; `flash` requires explicit fingerprints when automatic discovery would need the device |
 | `--verify-timeout SECONDS` | `flash`, `upload` | `CheckUpgradeFile` and apply timeout; default `120` |
 
 `build --help` lists fingerprint presets. Individual fingerprint options
 override preset values.
+
+| Commands | Accepted with `--force` |
+|----------|-------------------------|
+| `build`, `flash`, `upload`, `apply ABC` | A block CRC16 mismatch, with any bootloader |
+| `flash`, `upload`, `apply ABC` | A `CONF` or `APPL` signature that fails verification when the device reports FGBL 2.1.0 and the update leaves the device's FGBL in place |
+| `upload`, `apply ABC` | Selected container errors, including descriptor and payload CRC32 mismatches |
+
+The bootloader determines which checks a block must pass; see
+[resmed_image validation](resmed_image.md#validation). For live OTA, the
+client uses the incoming FGBL if the update includes one, and otherwise the
+device's `BootloaderIdentifier`.
+
+If `upload` requires `--force`, repeat it for a separate `apply ABC`.
+To repair the CRC16 before creating the container, use `build --fix-crc`
+or `flash --fix-crc`.
+
+> **Stock FGBL 2.1.0 checks block signatures after programming.** A block with
+> an invalid signature can leave the device unable to boot.
 
 For the security fingerprint, live `flash` reads `_SBA` and `_SKF` unless
 overridden. When `_SBA` is `No`, it uses zero. An offline `build` for a device
@@ -239,6 +257,7 @@ Apply a previously uploaded and verified container without repeating
 |--------|---------|
 | `--hash HEX64` | Successful upload's SHA-256 instead of a host `ABC` file |
 | `--authentication HEX64` | Precomputed HMAC instead of an OTA key |
+| `--force` | With a host `ABC` file, allow the same [local validation failures](#container-options) as `upload` |
 
 Default apply mode and key sources are listed under [Apply modes](#apply-modes).
 The host file must be the same container that was uploaded.
@@ -399,7 +418,7 @@ verify each fragment by readback, and reset.
 | Option | Meaning | Default |
 |--------|---------|---------|
 | `--fix-crc` | Repair input CRC footers in memory before programming | Off |
-| `--force` | Permit programming despite local validation failures | Off |
+| `--force` | Allow a block CRC16 mismatch, with any bootloader | Off |
 
 [Firmware inputs](#firmware-inputs) and [Transport options](#transport-options)
 apply. CRC checks run before connecting. An already-running service is reused
