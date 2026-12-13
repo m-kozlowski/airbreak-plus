@@ -32,7 +32,7 @@ resmed_image.py compose OUTPUT BLOCK_OPTIONS
 
 ## Description
 
-Identifies firmware images and blocks, checks their CRCs, extracts selected
+Identifies firmware images and blocks, checks their integrity, extracts selected
 blocks, replaces blocks in an existing image, and assembles complete images
 from separate sources, entirely offline.
 
@@ -40,7 +40,7 @@ from separate sources, entirely offline.
 
 | Argument | Meaning |
 |----------|---------|
-| `IMAGE` | Input image or block for `info`; complete base image for `extract` and `replace` |
+| `IMAGE` | Input image for `info` or `extract`, standalone block for `info`, or full base image for `replace` |
 | `OUTPUT` | Complete output image |
 | `BLOCK_OPTIONS` | One or more block-path options listed under each command |
 
@@ -49,7 +49,11 @@ Supported layouts:
 | Platform | Full image | Blocks | Bootloader layout |
 |----------|------------|--------|-------------------|
 | Air 10 | 1 MiB | `BLX`, `CCX`, `CDX` | `SX577-0200`, `SX585-0200` |
-| Air11 | 2 MiB | `FGBL`, `CONF`, `APPL` | `1.1.0.736edbdfd` |
+| Air11 | 2 MiB | `FGBL`, `CONF`, `APPL` | `1.1.0.736edbdfd`, `2.1.0.8046cc2bd` |
+
+Air11 `info` and `extract` also accept raw 1920 KiB APCX (CONF and APPL).
+In a full dump, eight zero bytes at the start of flash or an entire FGBL
+region filled with `0xFF` indicate that FGBL is unavailable.
 
 ## Commands
 
@@ -59,11 +63,11 @@ Supported layouts:
 info IMAGE
 ```
 
-Identify an image or standalone block and check its CRCs.
-
-Complete-image output includes the bootloader ID and each block's offset,
-size, and stored CRC. Standalone blocks are identified by size and content
-and checked independently.
+Identify an image or standalone block and report each applicable CRC and
+RSA signature. For raw Air11 APCX, dumps with unavailable FGBL and standalone
+CONF or APPL, `info` reports a result for each known public key fingerprint
+(SKF). Look for `ok` under the same SKF on both CONF and APPL. Only the CRC
+determines the exit status when FGBL is unavailable.
 
 ```sh
 resmed_image.py info firmware.bin
@@ -75,8 +79,8 @@ resmed_image.py info firmware.bin
 extract IMAGE BLOCK_OPTIONS
 ```
 
-Extract selected blocks from complete `IMAGE`, checking each block's CRC
-before writing.
+Extract available blocks from `IMAGE`, checking each block's integrity before
+writing.
 
 | Option | Output paths |
 |--------|----------------|
@@ -104,8 +108,8 @@ Copy complete `IMAGE` to `OUTPUT` with the selected blocks replaced.
 | `--blx PATH`, `--ccx PATH`, `--cdx PATH` | Air 10 blocks |
 | `--fgbl PATH`, `--conf PATH`, `--appl PATH` | Air11 blocks |
 
-Sources accept complete images or standalone blocks of the expected size.
-All selected blocks must belong to the same platform.
+Supply a complete image or a standalone block of the expected size from the
+same platform. If the base image lacks FGBL, supply it with `--fgbl`.
 
 ```sh
 resmed_image.py replace base.bin output.bin --ccx donor.bin --cdx donor.bin
@@ -145,13 +149,23 @@ Block operations require:
 
 - supported bootloader IDs matching the selected layout
 - block sizes matching that layout
-- valid block CRCs
+- valid CRCs and signatures where required
 - a CDX for the selected platform family
 - matching software versions when CCX and CDX come from full images
 
+For Air11 `compose` and `replace`, CONF and APPL may come from raw APCX or
+from a full image with a different bootloader ID. The output bootloader
+determines which checks these blocks must pass.
+
+Air11 FGBL 1.1.0 uses CRC16 for all three blocks. With FGBL 2.1.0,
+all three signatures must verify with the public key identified by the
+output FGBL. An unknown key stops the operation. CONF and APPL also require
+CRC16. Without Python `cryptography`, optional RSA-PSS/SHA-256 checks are
+reported as `not checked` and required checks stop the operation.
+
 ## Output
 
-`info` prints image identity and block CRC results. Other commands write binary
+`info` prints image identity and block integrity results. Other commands write binary
 files to the supplied paths and print operation summaries. Existing output files
 are replaced automatically. Errors go to stderr.
 
@@ -159,8 +173,8 @@ are replaced automatically. Errors go to stderr.
 
 | Status | Meaning |
 |--------|---------|
-| `0` | Successful operation; all reported CRCs valid for `info` |
-| `1` | Invalid image, CRC failure, or file error |
+| `0` | Successful operation; all required checks passed for `info` |
+| `1` | Invalid image, integrity check failure, or file error |
 | `2` | Invalid command-line syntax |
 
 ## Examples
