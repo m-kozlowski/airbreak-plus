@@ -2481,7 +2481,7 @@ class S11FirmwarePatches(CompiledPayloadMixin):
         }
 
     def finalize_airbreak_info(self):
-        """Install the AirbreakInfo RPC object with the completed manifest."""
+        """Install AirbreakInfo and the OpenFGBL RPC objects."""
         if not self.airbreak_info_enabled:
             return PatchOutcome.skip("AirbreakInfo disabled")
 
@@ -2492,6 +2492,7 @@ class S11FirmwarePatches(CompiledPayloadMixin):
         data, _payload_ver, elf_path = self._load_versioned_payload(AS11_AIRBREAK_INFO_PAYLOAD)
         rpc_object = self._elf_symbol_addr(elf_path, "airbreak_info_rpc_object")
         version_object = self._elf_symbol_addr(elf_path, "openfgbl_version_rpc_object")
+        policy_object = self._elf_symbol_addr(elf_path, "openfgbl_policy_rpc_object")
         manifest_addr = self._elf_symbol_addr(elf_path, "airbreak_info_json")
         manifest_capacity = self._elf_symbol_size(elf_path, "airbreak_info_json")
         manifest_length_addr = self._elf_symbol_addr(elf_path, "airbreak_info_json_length")
@@ -2511,6 +2512,7 @@ class S11FirmwarePatches(CompiledPayloadMixin):
         flash, _off = self._inject_payload(AS11_AIRBREAK_INFO_PAYLOAD, data)
         self.rpc_object_register(rpc_object, "AirbreakInfo")
         self.rpc_object_register(version_object, "OpenFgblVersion")
+        self.rpc_object_register(policy_object, "OpenFgblPolicy")
         self.asf.patch(manifest, addr=manifest_addr - self.asf.FLASH_BASE, verbose=False)
         self.asf.write_u32(manifest_length_addr - self.asf.FLASH_BASE, len(manifest))
 

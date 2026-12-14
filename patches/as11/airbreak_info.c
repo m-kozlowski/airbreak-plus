@@ -1,4 +1,4 @@
-/* Expose build and patch metadata as the read-only AirbreakInfo RPC object. */
+/* Read-only RPC objects for Airbreak metadata and the running OpenFGBL. */
 
 #include "stubs.h"
 #include "rpc_object.h"
@@ -54,6 +54,14 @@ static int openfgbl_available(void *context)
     return words[0] == 0x6e65704f && words[1] == 0x4c424746;
 }
 
+static unsigned char *append_decimal_byte(unsigned char *p, unsigned char v)
+{
+    if (v >= 100) *p++ = '0' + v / 100;
+    if (v >= 10) *p++ = '0' + (v / 10) % 10;
+    *p++ = '0' + v % 10;
+    return p;
+}
+
 static int openfgbl_write_version(void *context, void *encoder)
 {
     unsigned char value[13];
@@ -61,18 +69,15 @@ static int openfgbl_write_version(void *context, void *encoder)
     if (!openfgbl_available(context)) return 0;
     *p++ = '"';
     for (unsigned int i = 8; i < 11; ++i) {
-        unsigned int v = OPENFGBL_MANIFEST[i];
         if (i != 8) *p++ = '.';
-        if (v >= 100) *p++ = '0' + v / 100;
-        if (v >= 10) *p++ = '0' + (v / 10) % 10;
-        *p++ = '0' + v % 10;
+        p = append_decimal_byte(p, OPENFGBL_MANIFEST[i]);
     }
     *p++ = '"';
     const rpc_json_span_t span = {value, p};
     return json_encoder_write_raw_span(context, encoder, &span);
 }
 
-static int openfgbl_write_schema(void *context, void *encoder)
+static int openfgbl_write_version_schema(void *context, void *encoder)
 {
     static const unsigned char schema[] = "{\"type\":\"string\",\"readOnly\":true}";
     const rpc_json_span_t span = {schema, schema + sizeof(schema) - 1u};
@@ -86,7 +91,32 @@ const rpc_object_t openfgbl_version_rpc_object
         .dataitem_var_id = RPC_OBJECT_NO_DATAITEM,
         .is_available = openfgbl_available,
         .write_value = openfgbl_write_version,
-        .write_schema = openfgbl_write_schema,
+        .write_schema = openfgbl_write_version_schema,
+    };
+
+static int openfgbl_write_policy(void *context, void *encoder)
+{
+    unsigned char value[3];
+    if (!openfgbl_available(context)) return 0;
+    const rpc_json_span_t span = {value, append_decimal_byte(value, OPENFGBL_MANIFEST[11])};
+    return json_encoder_write_raw_span(context, encoder, &span);
+}
+
+static int openfgbl_write_policy_schema(void *context, void *encoder)
+{
+    static const unsigned char schema[] = "{\"type\":\"integer\",\"readOnly\":true}";
+    const rpc_json_span_t span = {schema, schema + sizeof(schema) - 1u};
+    return json_encoder_write_raw_span(context, encoder, &span);
+}
+
+const rpc_object_t openfgbl_policy_rpc_object
+    __attribute__((used, section(".rodata.rpc_object"))) = {
+        .name = "OpenFgblPolicy",
+        .name_length = sizeof("OpenFgblPolicy") - 1u,
+        .dataitem_var_id = RPC_OBJECT_NO_DATAITEM,
+        .is_available = openfgbl_available,
+        .write_value = openfgbl_write_policy,
+        .write_schema = openfgbl_write_policy_schema,
     };
 
 void __attribute__((section(".text.0.main")))
