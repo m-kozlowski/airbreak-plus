@@ -1423,13 +1423,11 @@ def verify_device_update(t: Transport, checked: CheckedPayload, *, force: bool =
     signatures = SignaturePolicy.ENFORCE
     if "FGBL" in target.blocks:
         if not boot.accepts_fgbl_ota0005:
-            # Stock APPL exposes OpenFGBL's boot-info but lacks the version RPC.
-            if force:
-                skf = fetch_fg_security_fingerprint(t, for_descriptor=False)
-            if skf != 0:
+            # Stock APPL can report the same BID and SKF for OpenFGBL and stock.
+            if not force:
                 raise SystemExit(f"FGBL {bid} does not accept {target.code} in OTA!0005")
-            log.warning("--force: %s has SKF zero and no confirmed OpenFGBL version. "
-                        "Stock FGBL does not accept %s in OTA!0005.", bid, target.code)
+            log.warning("--force: OpenFGBL unconfirmed. Stock FGBL %s does not accept %s in OTA!0005.",
+                        bid, target.code)
     elif any(name in boot.signed_blocks for name in target.blocks):
         skf = fetch_fg_security_fingerprint(t, for_descriptor=False)
         if force:
