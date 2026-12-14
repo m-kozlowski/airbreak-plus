@@ -1,4 +1,4 @@
-"""OpenFGBL policy byte shared by the image manifest and CAN SECURITY_INFO."""
+"""OpenFGBL policy byte shared by the image manifest, CAN and RPC."""
 
 from enum import IntFlag
 
@@ -11,6 +11,8 @@ class OpenFgblPolicy(IntFlag):
 
     @classmethod
     def decode(cls, value):
+        if type(value) is not int or not 0 <= value <= 0xff:
+            raise ValueError(f"expected a policy byte, got {value!r}")
         if value & 0xf0:
             raise ValueError(f"unknown OpenFGBL policy bits in 0x{value:02x}")
         return cls(value)
