@@ -802,6 +802,7 @@ def parse_container(data: bytes) -> dict:
 
     info = {
         "file_size":  len(data),
+        "file_sha256": hashlib.sha256(data).digest(),
         "magic":      magic,
         "magic_ok":   magic == MAGIC,
         "format":     fmt,
@@ -875,6 +876,7 @@ def print_info(info: dict, path: str | None = None) -> None:
     if path:
         print(f"File:          {path}")
     print(f"Total size:    {info['file_size']} bytes")
+    print(f"SHA256:        {info['file_sha256'].hex().upper()}")
     print(f"Magic:         {info['magic']!r}  "
           f"({'ok' if info['magic_ok'] else 'INVALID - expected OTA!'})")
     print(f"Format:        {info['format']!r}")
@@ -915,6 +917,18 @@ def print_info(info: dict, path: str | None = None) -> None:
 BLOCK_ATTEMPTS = 3  # per-UpgradeDataBlock retry budget
 
 
+def _upgrade_result(method: str, response: dict) -> object:
+    if "error" in response:
+        error = response["error"]
+        if isinstance(error, dict):
+            raise SystemExit(
+                f"{method}: RPC error {error.get('code', '?')}: {error.get('message', '?')}")
+        raise SystemExit(f"{method}: malformed RPC error")
+    if response.get("result") is None:
+        raise SystemExit(f"{method}: missing or null RPC result")
+    return response["result"]
+
+
 def _send_block(t: Transport, params: dict) -> None:
     """Send one UpgradeDataBlock. Retries up to BLOCK_ATTEMPTS times on FramingError / TimeoutError.
        UpgradeDataBlock is offset-addressed, so retrying is safe
@@ -925,12 +939,13 @@ def _send_block(t: Transport, params: dict) -> None:
             resp = t.rpc("UpgradeDataBlock", params,
                          timeout=BLOCK_RPC_TIMEOUT,
                          post_send_delay=0.0)
-            if resp.get("result") is True:
+            block = f"UpgradeDataBlock @0x{params['fileOffset']:08x}"
+            result = _upgrade_result(block, resp)
+            if result is True:
                 return
-            raise RuntimeError(
-                f"UpgradeDataBlock @0x{params['fileOffset']:08x} rejected "
-                f"by device (result={resp.get('result')!r}). Restart the "
-                f"upload with a fresh InitiateUpgrade.")
+            raise SystemExit(
+                f"{block} rejected by device (result={result!r}). "
+                "Restart the upload with a fresh InitiateUpgrade.")
         except (TimeoutError, FramingError) as exc:
             last_exc = exc
             if attempt < BLOCK_ATTEMPTS:
@@ -1221,7 +1236,10 @@ def phase_initiate(t: Transport, total: int) -> int:
     resp = t.rpc("InitiateUpgrade",
                  {"upgradeFileSize": total},
                  timeout=BLOCK_RPC_TIMEOUT)
-    raw_block = int(resp.get("result", {}).get("xferBlockSize", XFER_RAW_BYTES))
+    result = _upgrade_result("InitiateUpgrade", resp)
+    if not isinstance(result, dict):
+        raise SystemExit(f"InitiateUpgrade: unexpected result {result!r}")
+    raw_block = int(result.get("xferBlockSize", XFER_RAW_BYTES))
     if raw_block <= 0 or raw_block > XFER_RAW_BYTES:
         raise RuntimeError(f"device returned suspicious xferBlockSize={raw_block}")
     if raw_block != XFER_RAW_BYTES:
@@ -1276,12 +1294,12 @@ def phase_check(t: Transport, file_hash: str,
                 *, verify_timeout: float) -> None:
     """CheckUpgradeFile. can take tens of seconds."""
 
-    print(f"[3/3] CheckUpgradeFile hash={file_hash[:16]}...  "
+    print(f"[3/3] CheckUpgradeFile hash={file_hash}  "
           f"(timeout {verify_timeout:.0f}s)")
     resp = t.rpc("CheckUpgradeFile",
                  {"upgradeFileHash": file_hash},
                  timeout=verify_timeout)
-    result = resp.get("result")
+    result = _upgrade_result("CheckUpgradeFile", resp)
     print(f"  result: {result!r}")
     if result is not True:
         raise SystemExit(
@@ -1301,27 +1319,26 @@ def phase_apply(t: Transport, *,
             "upgradeFileHash": file_hash,
             "resetSettingsToDefault": bool(reset_settings),
         }
-        print(f"[apply] ApplyUpgrade  (timeout {timeout:.0f}s)")
-        resp = t.rpc("ApplyUpgrade", params, timeout=timeout)
-        print(f"  result: {resp.get('result')!r}")
-        return
-
-    if mode == APPLY_AUTHENTICATED:
+        method = "ApplyUpgrade"
+        print(f"[apply] {method}  (timeout {timeout:.0f}s)")
+    elif mode == APPLY_AUTHENTICATED:
         tag = authentication
         if tag is None:
             tag = hmac.new(
                 key, file_hash_bytes, hashlib.sha256).hexdigest().upper()
-        print(f"[apply] ApplyAuthenticatedUpgrade tag={tag[:16]}...  "
+        method = "ApplyAuthenticatedUpgrade"
+        print(f"[apply] {method} tag={tag[:16]}...  "
               f"(timeout {timeout:.0f}s)")
-        resp = t.rpc("ApplyAuthenticatedUpgrade",
-                     {"upgradeFileHash": file_hash,
-                      "authentication":  tag},
-                     timeout=timeout)
-        print(f"  result: {resp.get('result')!r}")
-        print("Device should reboot and hand off to the bootloader/apply stage.")
-        return
+        params = {"upgradeFileHash": file_hash, "authentication": tag}
+    else:
+        raise ValueError(f"phase_apply called with mode={mode!r}; caller bug")
 
-    raise ValueError(f"phase_apply called with mode={mode!r}; caller bug")
+    result = _upgrade_result(method, t.rpc(method, params, timeout=timeout))
+    if not isinstance(result, dict) or result.get("confirmResult") != "MatchingFileUpgradeTriggered":
+        raise SystemExit(f"{method}: device did not confirm the upgrade (result={result!r})")
+    print(f"  result: {result!r}")
+    if mode == APPLY_AUTHENTICATED:
+        print("Device should reboot and hand off to the bootloader/apply stage.")
 
 
 def transfer_container(t: Transport, abc: bytes, *, apply_mode: ApplyMode,
@@ -1847,6 +1864,9 @@ def _service_write(client, target: int, target_name: str,
 def cmd_build(args) -> int:
     target = resolve_target_from_args(args)
     checked = prepare_payload(args, target)
+    if _explicit_device_spec(args) and args.fg_security_fingerprint is None:
+        log.warning("build runs offline and ignores the device selector. "
+                    "Defaulting to --fg-security-fingerprint 0.")
     abc = _build_container(args, checked)
     out = Path(args.output)
     out.write_bytes(abc)
@@ -2034,7 +2054,7 @@ def apply_input(args) -> tuple[str, bytes, CheckedPayload | None]:
 
     data, info = read_container(args.file)
     checked = validate_container(data, info, args.file, force=args.force)
-    digest = hashlib.sha256(data).digest()
+    digest = info["file_sha256"]
     return digest.hex().upper(), digest, checked
 
 
@@ -2065,6 +2085,8 @@ def _apply_kwargs_from_args(args, *, apply_mode: ApplyMode) -> dict:
 
 def cmd_apply(args) -> int:
     file_hash, file_hash_bytes, checked = apply_input(args)
+    if checked is not None:
+        print(f"SHA256:        {file_hash}")
     apply_mode = resolved_apply_mode_for_command(args)
     kwargs = _apply_kwargs_from_args(args, apply_mode=apply_mode)
 
