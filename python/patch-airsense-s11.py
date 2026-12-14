@@ -24,7 +24,7 @@ import sys
 from lib.as11_conf_discovery import discover_rpc_json_permission_count
 from lib.as11_firmware import S11Firmware, openfgbl_version
 from lib.as11_patch_versions import AS11_FGBL_PATCH_VERSIONS, AS11_PATCH_VERSIONS
-from lib.compiled_payload import CompiledPayloadMixin, CompiledPayloadUnavailable
+from lib.compiled_payload import CompiledPayloadMixin, CompiledPayloadOccupied, CompiledPayloadUnavailable
 from lib.patch_runner import (
     PatchOutcome, PatchVersionUnavailable, apply_patch_phases, apply_reported_patch, exit_with,
     run_main, run_unreported_step)
@@ -420,7 +420,14 @@ class S11FirmwarePatches(CompiledPayloadMixin):
         for role in ("gate", "extension"):
             name = "as11_fgbl_service_" + role
             data, _, _ = self._load_versioned_payload(name, region="FGBL")
-            prepared[role] = self._validate_payload(name, data, region="FGBL")
+            try:
+                prepared[role] = self._validate_payload(name, data, region="FGBL")
+            except CompiledPayloadOccupied as exc:
+                raise CompiledPayloadOccupied(
+                    f"{exc}.\nRestore the stock FGBL ({self.asf.bid}) in a copy of the dump, "
+                    "then patch the copy.\n"
+                    "  python3 python/resmed_image.py replace device-dump.bin device-original.bin --fgbl reference.bin"
+                ) from exc
         for payload in prepared.values():
             self._install_payload(payload)
         for hook in version_data["gate_hooks"]:

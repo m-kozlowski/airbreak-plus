@@ -12,6 +12,10 @@ class CompiledPayloadUnavailable(CompiledPayloadError):
     """The selected firmware has no allocation for an optional payload."""
 
 
+class CompiledPayloadOccupied(CompiledPayloadError):
+    """The allocated payload area already contains different data."""
+
+
 @dataclass(frozen=True)
 class PreparedPayload:
     name: str
@@ -295,7 +299,7 @@ class CompiledPayloadMixin(object):
         off = storage - self.asf.FLASH_BASE
         if bytes(self.asf.fw[off:off + len(data)]) != data:
             if bytes(self.asf.fw[off:off + len(data)]) != bytes([empty_byte]) * len(data):
-                raise CompiledPayloadError(
+                raise CompiledPayloadOccupied(
                     "%s: payload area at 0x%08X is not empty" % (name, storage))
         return PreparedPayload(name, storage, off, data, empty_byte)
 
