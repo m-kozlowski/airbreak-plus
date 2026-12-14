@@ -1525,6 +1525,17 @@ def cmd_service(args) -> int:
             _print_service_security(client.security_info(timeout=args.timeout))
             return 0
 
+        if args.service_cmd in ("enable-security", "disable-security"):
+            if args.service_cmd == "enable-security":
+                client.enable_security(timeout=args.timeout)
+                print("FGBL protection requested for the next reset.")
+            else:
+                client.disable_security(timeout=args.timeout)
+                print("OpenFGBL verified that FGBL protection is off.")
+            client.reset(timeout=args.timeout)
+            print("Reset requested. Verify protection with service security-info or _SBE after boot.")
+            return 0
+
         if args.service_cmd == "enter":
             return 0
 
@@ -2444,6 +2455,18 @@ def main(argv=None) -> int:
     p_s_security = service_sub.add_parser("security-info", help="show flash protection and firmware signature requirements")
     _add_device_args(p_s_security, show_help=False)
     _add_service_link_args(p_s_security, defaults=False)
+
+    for command, summary, description in (
+            ("enable-security", "request FGBL protection and reset",
+             "Request FGBL protection and reset the device. Removing protection may require erasing flash."),
+            ("disable-security", "remove OpenFGBL protection and reset",
+             "Remove OpenFGBL protection and reset the device after verification.")):
+        p_s_change = service_sub.add_parser(command, help=summary, description=description, allow_abbrev=False)
+        _add_device_args(p_s_change, show_help=False)
+        _add_service_link_args(p_s_change, defaults=False)
+        p_s_change.add_argument("--confirm-security-change", action="store_true", required=True,
+                                help="confirm changing FGBL protection and resetting the device")
+        p_s_change.add_argument("--enter", action="store_true", help="enter service mode first, as service enter does")
 
     p_s_enter = service_sub.add_parser(
         "enter", help="enter service mode during a reset"

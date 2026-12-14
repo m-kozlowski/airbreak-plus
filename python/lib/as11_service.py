@@ -31,6 +31,8 @@ COMMAND_RESET = 0x06
 COMMAND_READ_LZ4 = 0x07
 COMMAND_WRITE_LZ4 = 0x08
 COMMAND_SECURITY_INFO = 0x09
+COMMAND_ENABLE_SECURITY = 0x0D
+COMMAND_DISABLE_SECURITY = 0x0E
 
 STATUS_OK = 0x00
 STATUS_BAD_COMMAND = 0x01
@@ -49,6 +51,7 @@ STATUS_NAMES = {
     0x0B: "EntryTimeout",
     0x0C: "DecodeFailure",
     0x0D: "Busy",
+    0x0E: "SecurityConflict",
 }
 
 TARGET_FGCB = 0x01
@@ -214,6 +217,18 @@ class _ServiceClient:
             ota0006_signature_policy=_OTA0006_SIGNATURE_POLICIES[flags[3]],
             public_key_sha256=payload[_SECURITY_FLAGS.size:] or None,
         )
+
+    def enable_security(self, *, timeout: float = 5.0) -> None:
+        """Queue FGBL protection for the next reset."""
+        payload = self.request(COMMAND_ENABLE_SECURITY, timeout=timeout)
+        if payload:
+            raise FramingError("service ENABLE_SECURITY response must not carry a payload")
+
+    def disable_security(self, *, timeout: float = 5.0) -> None:
+        """Wait for OpenFGBL to remove protection and verify the result."""
+        payload = self.request(COMMAND_DISABLE_SECURITY, timeout=timeout)
+        if payload:
+            raise FramingError("service DISABLE_SECURITY response must not carry a payload")
 
     def read(self, target: int, offset: int, length: int, *,
              timeout: float = 5.0) -> bytes:
