@@ -406,22 +406,26 @@ def fetch_fg_security_fingerprint(t: Transport, *, for_descriptor: bool = True) 
 
     available = result.get("_SBA")
     fingerprint = result.get("_SKF")
-    log.info("device reports _SBA=%r  _SKF=%r", available, fingerprint)
-
-    if available == "No":
-        return 0 if for_descriptor else None
-    if available != "Yes" or fingerprint is None:
-        log.warning("unexpected FG security values: _SBA=%r _SKF=%r",
-                    available, fingerprint)
-        return None
     try:
         value = int(fingerprint, 0) if isinstance(fingerprint, str) else fingerprint
     except ValueError:
         value = None
-    if type(value) is not int or not -0x80000000 <= value <= 0xFFFFFFFF:
-        log.warning("Get(_SKF) returned an invalid 32-bit fingerprint: %r", fingerprint)
+    if type(value) is int and -0x80000000 <= value <= 0xFFFFFFFF:
+        value &= 0xFFFFFFFF
+        skf_text = f"0x{value:08x}"
+    else:
+        value = None
+        skf_text = repr(fingerprint)
+    log.info("device reports _SBA=%r  _SKF=%s", available, skf_text)
+
+    if available == "No":
+        return 0 if for_descriptor else None
+    if available != "Yes" or fingerprint is None:
+        log.warning("unexpected FG security values: _SBA=%r _SKF=%s", available, skf_text)
         return None
-    return value & 0xFFFFFFFF
+    if value is None:
+        log.warning("Get(_SKF) returned an invalid 32-bit fingerprint: %r", fingerprint)
+    return value
 
 
 def fg_security_digest(skf: int) -> bytes:
@@ -429,7 +433,7 @@ def fg_security_digest(skf: int) -> bytes:
         return bytes(32)
     path = FGBL_KEY_DIR / f"{skf:08x}.pem"
     if not path.is_file():
-        raise SystemExit(f"unknown FGBL public key (SKF 0x{skf:08X}); cannot build the 0005 security digest")
+        raise SystemExit(f"unknown FGBL public key (SKF 0x{skf:08x}); cannot build the 0005 security digest")
     try:
         return fgbl_public_key_sha256(load_fgbl_public_key(path))
     except (ImageError, OSError) as exc:
@@ -715,7 +719,7 @@ def resolve_descriptor_fingerprints(
             raise SystemExit(
                 "could not resolve the device FG security fingerprint; "
                 "pass --fg-security-fingerprint explicitly")
-        print(f"[auto] using FG security fingerprint 0x{security:08X} in descriptor")
+        print(f"[auto] using FG security fingerprint 0x{security:08x} in descriptor")
     return conf_appl, fgbl_appl, security or 0
 
 
@@ -887,7 +891,7 @@ def print_info(info: dict, path: str | None = None) -> None:
               f"CONF/APPL=0x{info['conf_appl_compatibility_fingerprint']:08X}  "
               f"FGBL/APPL=0x{info['fgbl_appl_compatibility_fingerprint']:08X}")
         print("FG security:   "
-              f"0x{info['fg_security_fingerprint']:08X}")
+              f"0x{info['fg_security_fingerprint']:08x}")
         print(f"Segment count: {info['segment_count']}")
         table_tag = "ok" if info["segment_table_ok"] else "INVALID"
         data_tag = "ok" if info["segment_data_len_ok"] else "MISMATCH"
