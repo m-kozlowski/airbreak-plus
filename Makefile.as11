@@ -7,6 +7,7 @@ AS11_PATCHER_DEPS := \
 	python/patch-airsense-s11.py \
 	python/as11_edf_superset.py \
 	python/lib/as11_firmware.py \
+	python/lib/as11_openfgbl.py \
 	$(wildcard keys/fgbl/*.pem) \
 	python/lib/as11_patch_options.py \
 	python/lib/as11_patch_versions.py \

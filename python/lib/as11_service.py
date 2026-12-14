@@ -14,6 +14,7 @@ except ImportError:
     _lz4_block = None
 
 from as11_can_common import CanTxBufferFull
+from as11_openfgbl import OpenFgblPolicy
 from as11_rpc import FramingError, TransportError
 
 
@@ -135,7 +136,18 @@ class ServiceSecurityInfo:
     fgbl_secure: bool | None = None
     boot_signatures_enforced: bool | None = None
     ota0006_signature_policy: str = "unknown"
-    public_key_sha256: bytes | None = None
+    public_key_digests: tuple[bytes, ...] = ()
+    policy: OpenFgblPolicy | None = None
+
+    @property
+    def public_key_sha256(self) -> bytes | None:
+        return self.public_key_digests[0] if self.public_key_digests else None
+
+    @property
+    def apcx_signatures_required(self) -> bool | None:
+        if self.policy is None:
+            return self.boot_signatures_enforced
+        return bool(self.policy & OpenFgblPolicy.REQUIRE_APCX_SIGNATURES)
 
 
 class _ServiceClient:
@@ -205,17 +217,39 @@ class _ServiceClient:
                 return ServiceSecurityInfo()
             raise
 
-        if len(payload) not in (_SECURITY_FLAGS.size, _SECURITY_FLAGS.size + 32):
-            raise FramingError(f"service SECURITY_INFO payload has {len(payload)} bytes; expected 4 or 36")
+        if len(payload) not in (3, 35, 67, 4, 36):
+            raise FramingError(f"service SECURITY_INFO payload has {len(payload)} bytes; expected 3, 35, 67, 4 or 36")
+        if any(value not in _SECURITY_VALUES for value in payload[:2]):
+            raise FramingError(f"invalid service SECURITY_INFO flash flags: {tuple(payload[:2])}")
+        if len(payload) in (3, 35, 67):
+            try:
+                policy = OpenFgblPolicy.decode(payload[2])
+            except ValueError as exc:
+                raise FramingError(str(exc)) from exc
+            digests = tuple(payload[i:i + 32] for i in range(3, len(payload), 32))
+            if len(set(digests)) != len(digests):
+                raise FramingError("duplicate SECURITY_INFO key digests")
+            ota = bool(policy & OpenFgblPolicy.REQUIRE_OTA0006_SIGNATURE)
+            apcx = bool(policy & OpenFgblPolicy.REQUIRE_APCX_SIGNATURES)
+            if (ota or apcx) and not digests:
+                raise FramingError("SECURITY_INFO requires signatures but lists no keys")
+            return ServiceSecurityInfo(
+                security_enabled=_SECURITY_VALUES[payload[0]],
+                fgbl_secure=_SECURITY_VALUES[payload[1]],
+                boot_signatures_enforced=None if apcx else False,
+                ota0006_signature_policy="required" if ota else "not_required",
+                public_key_digests=digests,
+                policy=policy,
+            )
         flags = _SECURITY_FLAGS.unpack_from(payload)
-        if any(value not in _SECURITY_VALUES for value in flags[:3]) or flags[3] not in _OTA0006_SIGNATURE_POLICIES:
+        if flags[2] not in _SECURITY_VALUES or flags[3] not in _OTA0006_SIGNATURE_POLICIES:
             raise FramingError(f"invalid service SECURITY_INFO flags: {flags}")
         return ServiceSecurityInfo(
             security_enabled=_SECURITY_VALUES[flags[0]],
             fgbl_secure=_SECURITY_VALUES[flags[1]],
             boot_signatures_enforced=_SECURITY_VALUES[flags[2]],
             ota0006_signature_policy=_OTA0006_SIGNATURE_POLICIES[flags[3]],
-            public_key_sha256=payload[_SECURITY_FLAGS.size:] or None,
+            public_key_digests=(payload[_SECURITY_FLAGS.size:],) if len(payload) == 36 else (),
         )
 
     def enable_security(self, *, timeout: float = 5.0) -> None:

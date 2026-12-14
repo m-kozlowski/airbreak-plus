@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .as11_conf_discovery import discover_conf_global_count, discover_dataitem_layout
+from .as11_openfgbl import OpenFgblPolicy
 from .firmware_io import ImageError, block_crc, paths_alias, read_ascii_id, read_file, write_output
 
 
@@ -89,6 +90,14 @@ def openfgbl_version(identifier):
         return None
     version = tuple(map(int, match.groups()))
     return version if max(version) <= 255 else None
+
+
+def openfgbl_policy(fgbl):
+    """Read the policy byte from an identified OpenFGBL image."""
+    try:
+        return OpenFgblPolicy.decode(fgbl[OPENFGBL.bid_offset + 11])
+    except (IndexError, ValueError) as exc:
+        raise ImageError(f"invalid OpenFGBL manifest: {exc}") from exc
 
 
 def as11_bootloader(bid):
@@ -230,16 +239,20 @@ class Air11Integrity:
     signature_present: bool
     signatures: dict[int, bool]
     signature_errors: tuple[str, ...] = ()
+    require_apcx_signature: bool = False
 
     @property
     def valid_signature(self) -> bool:
-        """A known FGBL selects exactly one trusted key for this block."""
+        """OpenFGBL accepts either configured key independently for each region."""
+        if self.require_apcx_signature:
+            return any(self.signatures.values())
         return not self.signature_errors and len(self.signatures) == 1 and all(self.signatures.values())
 
     def signature_failed(self, name: str) -> bool:
         """Return whether this block failed a signature check required by its bootloader."""
         boot = as11_bootloader(self.boot_id)
-        return boot is not None and name in boot.signed_blocks and not self.valid_signature
+        required = self.require_apcx_signature or (boot is not None and name in boot.signed_blocks)
+        return required and not self.valid_signature
 
     def __str__(self):
         checks = []
@@ -262,7 +275,7 @@ class Air11Integrity:
 class Air11Verifier:
     """Report block checks for one bootloader or all known keys if FGBL is absent."""
 
-    def __init__(self, boot_id, *, fgbl=None, skf=None, layout=AS11_LAYOUT):
+    def __init__(self, boot_id, *, fgbl=None, skf=None, layout=AS11_LAYOUT, apcx_key_digests=None):
         self.boot_id = boot_id
         self.boot = as11_bootloader(boot_id)
         self.layout = self.boot.layout if self.boot else layout
@@ -270,16 +283,23 @@ class Air11Verifier:
         self.key_errors = []
         if boot_id and self.boot is None:
             raise ImageError(f"unsupported Air11 bootloader ID {boot_id!r}")
+        self.require_apcx = self.boot is OPENFGBL and (
+            apcx_key_digests is not None or
+            (fgbl is not None and bool(openfgbl_policy(fgbl) & OpenFgblPolicy.REQUIRE_APCX_SIGNATURES))
+        )
         try:
-            self._load_keys(fgbl, skf)
+            self._load_keys(fgbl, skf, apcx_key_digests)
         except (ImageError, OSError) as exc:
             self.key_errors.append(str(exc))
 
-    def _load_keys(self, fgbl, skf):
-        digest = None
-        if self.boot:
+    def _load_keys(self, fgbl, skf, apcx_key_digests):
+        if self.require_apcx and apcx_key_digests is not None:
+            # The SKF selects a file, but only the complete digest identifies a trusted key.
+            paths = [(FGBL_KEY_DIR / f"{fgbl_skf(digest):08x}.pem", digest) for digest in apcx_key_digests]
+        elif self.boot and not self.require_apcx:
             if not self.boot.signed_blocks:
                 return
+            digest = None
             if fgbl is not None:
                 digest = self.boot.public_key_sha256(fgbl)
                 skf = fgbl_skf(digest)
@@ -288,13 +308,14 @@ class Air11Verifier:
             path = FGBL_KEY_DIR / f"{skf:08x}.pem"
             if not path.is_file():
                 raise ImageError(f"unknown FGBL public key (SKF 0x{skf:08x})")
-            paths = [path]
+            paths = [(path, digest)]
         else:
-            paths = sorted(FGBL_KEY_DIR.glob("*.pem"))
+            # An incoming OpenFGBL manifest gives the policy but no key digests.
+            paths = [(path, None) for path in sorted(FGBL_KEY_DIR.glob("*.pem"))]
             if not paths:
                 raise ImageError(f"no FGBL public keys in {FGBL_KEY_DIR}")
 
-        for path in paths:
+        for path, digest in paths:
             if not re.fullmatch(r"[0-9a-f]{8}\.pem", path.name):
                 self.key_errors.append(f"{path}: expected an eight-digit lowercase SKF filename")
                 continue
@@ -312,13 +333,14 @@ class Air11Verifier:
         crc = block_crc(block) if as11_has_crc(name, self.boot_id) else None
         end = len(block) - 512 - (2 if crc is not None else 0)
         present = int.from_bytes(block[end - 8:end - 4], "little") == 1
-        if not present or (self.boot and name not in self.boot.signed_blocks):
-            return Air11Integrity(self.boot_id, crc, present, {})
+        required = self.require_apcx and name in AS11_APCX_BLOCKS
+        if not present or (self.boot and name not in self.boot.signed_blocks and not required):
+            return Air11Integrity(self.boot_id, crc, present, {}, require_apcx_signature=required)
         signatures = {}
         if self.keys:
             data, signature = bytes(block[:end]), bytes(block[end:end + 512])
             signatures = {skf: as11_signature_valid(data, signature, key) for skf, key in self.keys.items()}
-        return Air11Integrity(self.boot_id, crc, present, signatures, tuple(self.key_errors))
+        return Air11Integrity(self.boot_id, crc, present, signatures, tuple(self.key_errors), required)
 
 
 def as11_integrity_error(name: str, result: Air11Integrity, *, allow_crc_mismatch=False,
