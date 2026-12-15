@@ -21,9 +21,13 @@ may reset persisted settings or sleep data on first boot.
 ## Prerequisites
 
 - a complete Air11 image named `as11.bin`
+- Git
 - Python 3.10 or newer
 - GNU Make
 - `arm-none-eabi-gcc`, linker, and objcopy
+
+Build from a Git clone of Airbreak. Make automatically downloads the pinned
+revision of `fgbl-service-core` if it is missing locally.
 
 ## Standard Build
 

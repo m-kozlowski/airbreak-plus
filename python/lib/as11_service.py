@@ -87,6 +87,10 @@ _HEADER = struct.Struct("<BBBBHH")
 _CRC = struct.Struct("<H")
 _INFO = struct.Struct("<BBB16s")
 _SECURITY_FLAGS = struct.Struct("<BBBB")
+_UNIFIED_SECURITY_VERSION = (0, 16, 0)
+_UNIFIED_SECURITY_SELECTOR = b"\x01"
+_UNIFIED_SECURITY_FLAGS = struct.Struct("<7B")
+_REPLACEMENT_POLICIES = {0: "disallowed", 1: "allowed", 2: "unsupported", 0xFF: "unknown"}
 _SECURITY_VALUES = {0: False, 1: True, 0xFF: None}
 _OTA0006_SIGNATURE_POLICIES = {0: "not_required", 1: "required", 2: "unsupported", 0xFF: "unknown"}
 _READ = struct.Struct("<BIH")
@@ -138,22 +142,20 @@ class ServiceSecurityInfo:
     ota0006_signature_policy: str = "unknown"
     public_key_digests: tuple[bytes, ...] = ()
     policy: OpenFgblPolicy | None = None
+    fgbl_signature_required: bool | None = None
+    apcx_signatures_required: bool | None = None
+    fgbl_replacement: tuple[str, str] | None = None
 
     @property
     def public_key_sha256(self) -> bytes | None:
         return self.public_key_digests[0] if self.public_key_digests else None
-
-    @property
-    def apcx_signatures_required(self) -> bool | None:
-        if self.policy is None:
-            return self.boot_signatures_enforced
-        return bool(self.policy & OpenFgblPolicy.REQUIRE_APCX_SIGNATURES)
 
 
 class _ServiceClient:
     """Common request and response handling for service transports."""
 
     def __init__(self) -> None:
+        self._identity: ServiceInfo | None = None
         self._sequence = time.monotonic_ns() & 0xFFFF
         self._read_lz4_supported = _lz4_block is not None
         self._write_lz4_supported = _lz4_block is not None
@@ -193,8 +195,7 @@ class _ServiceClient:
         payload = self.request(COMMAND_INFO, timeout=timeout)
         return self._decode_info(payload)
 
-    @staticmethod
-    def _decode_info(payload: bytes) -> ServiceInfo:
+    def _decode_info(self, payload: bytes) -> ServiceInfo:
         if len(payload) != _INFO.size:
             raise FramingError(
                 f"service INFO payload has {len(payload)} bytes; expected "
@@ -204,19 +205,58 @@ class _ServiceClient:
         build_id = build_id_raw.split(b"\0", 1)[0].decode(
             "ascii", errors="replace"
         )
-        return ServiceInfo(
+        self._identity = ServiceInfo(
             service_version=(major, minor, patch),
             fgbl_build_id=build_id,
         )
+        return self._identity
 
     def security_info(self, *, timeout: float = 5.0) -> ServiceSecurityInfo:
+        identity = self._identity or self.info(timeout=timeout)
+        unified = identity.service_version >= _UNIFIED_SECURITY_VERSION
+        selector = _UNIFIED_SECURITY_SELECTOR if unified else b""
         try:
-            payload = self.request(COMMAND_SECURITY_INFO, timeout=timeout)
+            payload = self.request(COMMAND_SECURITY_INFO, selector, timeout=timeout)
         except ServiceResponseError as exc:
-            if exc.command == COMMAND_SECURITY_INFO and exc.status == STATUS_BAD_COMMAND:
+            if not unified and exc.command == COMMAND_SECURITY_INFO and exc.status == STATUS_BAD_COMMAND:
                 return ServiceSecurityInfo()
             raise
+        if unified:
+            return self._decode_unified_security(payload)
+        return self._decode_legacy_security(payload)
 
+    @staticmethod
+    def _key_digests(payload: bytes, start: int, required: bool) -> tuple[bytes, ...]:
+        digests = tuple(payload[i:i + 32] for i in range(start, len(payload), 32))
+        if len(set(digests)) != len(digests):
+            raise FramingError("duplicate SECURITY_INFO key digests")
+        if required and not digests:
+            raise FramingError("SECURITY_INFO requires signatures but lists no keys")
+        return digests
+
+    @classmethod
+    def _decode_unified_security(cls, payload: bytes) -> ServiceSecurityInfo:
+        if len(payload) not in (7, 39, 71):
+            raise FramingError(f"unified SECURITY_INFO payload has {len(payload)} bytes, expected 7, 39 or 71")
+        flags = _UNIFIED_SECURITY_FLAGS.unpack_from(payload)
+        if (any(value not in _SECURITY_VALUES for value in flags[:4])
+                or flags[4] not in _OTA0006_SIGNATURE_POLICIES
+                or any(value not in _REPLACEMENT_POLICIES for value in flags[5:])):
+            raise FramingError(f"invalid unified SECURITY_INFO flags: {flags}")
+        fgbl, apcx = (_SECURITY_VALUES[value] for value in flags[2:4])
+        return ServiceSecurityInfo(
+            security_enabled=_SECURITY_VALUES[flags[0]],
+            fgbl_secure=_SECURITY_VALUES[flags[1]],
+            boot_signatures_enforced=fgbl if fgbl == apcx else None,
+            ota0006_signature_policy=_OTA0006_SIGNATURE_POLICIES[flags[4]],
+            public_key_digests=cls._key_digests(payload, _UNIFIED_SECURITY_FLAGS.size, 1 in flags[2:5]),
+            fgbl_signature_required=fgbl,
+            apcx_signatures_required=apcx,
+            fgbl_replacement=(_REPLACEMENT_POLICIES[flags[5]], _REPLACEMENT_POLICIES[flags[6]]),
+        )
+
+    @classmethod
+    def _decode_legacy_security(cls, payload: bytes) -> ServiceSecurityInfo:
         if len(payload) not in (3, 35, 67, 4, 36):
             raise FramingError(f"service SECURITY_INFO payload has {len(payload)} bytes; expected 3, 35, 67, 4 or 36")
         if any(value not in _SECURITY_VALUES for value in payload[:2]):
@@ -226,13 +266,9 @@ class _ServiceClient:
                 policy = OpenFgblPolicy.decode(payload[2])
             except ValueError as exc:
                 raise FramingError(str(exc)) from exc
-            digests = tuple(payload[i:i + 32] for i in range(3, len(payload), 32))
-            if len(set(digests)) != len(digests):
-                raise FramingError("duplicate SECURITY_INFO key digests")
             ota = bool(policy & OpenFgblPolicy.REQUIRE_OTA0006_SIGNATURE)
             apcx = bool(policy & OpenFgblPolicy.REQUIRE_APCX_SIGNATURES)
-            if (ota or apcx) and not digests:
-                raise FramingError("SECURITY_INFO requires signatures but lists no keys")
+            digests = cls._key_digests(payload, 3, ota or apcx)
             return ServiceSecurityInfo(
                 security_enabled=_SECURITY_VALUES[payload[0]],
                 fgbl_secure=_SECURITY_VALUES[payload[1]],
@@ -240,6 +276,7 @@ class _ServiceClient:
                 ota0006_signature_policy="required" if ota else "not_required",
                 public_key_digests=digests,
                 policy=policy,
+                apcx_signatures_required=apcx,
             )
         flags = _SECURITY_FLAGS.unpack_from(payload)
         if flags[2] not in _SECURITY_VALUES or flags[3] not in _OTA0006_SIGNATURE_POLICIES:
@@ -248,6 +285,7 @@ class _ServiceClient:
             security_enabled=_SECURITY_VALUES[flags[0]],
             fgbl_secure=_SECURITY_VALUES[flags[1]],
             boot_signatures_enforced=_SECURITY_VALUES[flags[2]],
+            apcx_signatures_required=_SECURITY_VALUES[flags[2]],
             ota0006_signature_policy=_OTA0006_SIGNATURE_POLICIES[flags[3]],
             public_key_digests=(payload[_SECURITY_FLAGS.size:],) if len(payload) == 36 else (),
         )
@@ -379,6 +417,7 @@ class _ServiceClient:
             raise FramingError("service WRITE response must not carry a payload")
 
     def reset(self, *, timeout: float = 5.0) -> None:
+        self._identity = None
         payload = self.request(COMMAND_RESET, timeout=timeout)
         if payload:
             raise FramingError("service RESET response must not carry a payload")

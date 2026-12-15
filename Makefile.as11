@@ -36,7 +36,6 @@ as11_appl_payload_versions = $(strip $(foreach v,$(AS11_PAYLOAD_LAYOUT_VERSIONS)
 as11_fgbl_payload_versions = $(strip $(foreach v,$(AS11_FGBL_PAYLOAD_VERSIONS),$(if $(filter $(1),$(AS11_FGBL_PAYLOADS_$(v))),$(v))))
 as11_payload_versions = $(strip $(call as11_appl_payload_versions,$(1)) $(call as11_fgbl_payload_versions,$(1)))
 as11_payload_bins = $(foreach v,$(call as11_payload_versions,$(1)),$(BUILD)/$(1)_$(v).bin)
-as11_payload_extra_objs = $(foreach o,$(AS11_PAYLOAD_EXTRA_OBJECTS_$(1)),$(BUILD)/$(o)_$(2).o)
 as11_fgbl_payload_region = $(if $(filter $(1),$(AS11_FGBL_SRAM_PAYLOADS_$(2))),fgbl_sram,fgbl)
 as11_layout_field = awk -v name="$(1)" -v field="$(2)" '$$$$1 == name { print $$$$field; found=1; exit } END { if (!found) exit 1 }' $(strip $(3))
 
@@ -49,16 +48,32 @@ AS11_PAYLOAD_LAYOUT_TSVS := \
 	$(foreach v,$(AS11_PAYLOAD_LAYOUT_VERSIONS),$(BUILD)/as11_payload_layout_$(v).tsv) \
 	$(foreach v,$(AS11_FGBL_PAYLOAD_VERSIONS),$(BUILD)/as11_fgbl_payload_layout_$(v).tsv)
 
+FGBL_SERVICE_CORE ?= $(SRC)/as11/fgbl-service-core
+
+# Only the default location is a submodule. An override is a local source tree.
+ifeq ($(origin FGBL_SERVICE_CORE),file)
+AS11_FGBL_CORE_PIN := $(shell git rev-parse --verify :./$(FGBL_SERVICE_CORE) 2>/dev/null)
+AS11_FGBL_CORE_HEAD := $(shell test -e $(FGBL_SERVICE_CORE)/.git && \
+    git -C $(FGBL_SERVICE_CORE) rev-parse HEAD || echo missing)
+endif
+
+# Link the shared service into the SRAM extension, including the size probe.
+AS11_FGBL_CORE := $(patsubst ~/%,$(HOME)/%,$(FGBL_SERVICE_CORE))
+AS11_FGBL_CORE_MODULES := service commands storage memory fdcan
+AS11_FGBL_EXTENSION_LD := $(SRC)/as11/fgbl_service_extension.ld
 AS11_PAYLOAD_CFLAGS_as11_fgbl_service_extension := \
 	-fno-builtin -fno-unwind-tables -fno-asynchronous-unwind-tables \
-	-ffunction-sections
+	-ffunction-sections -fdata-sections -I$(AS11_FGBL_CORE)/include \
+	-I$(AS11_FGBL_CORE)/third_party/lz4 -isystem $(shell $(CC) -print-file-name=include)
 AS11_PAYLOAD_CFLAGS_as11_fgbl_lz4 := \
-	-fno-unwind-tables -fno-asynchronous-unwind-tables -ffunction-sections \
-	-DLZ4_FREESTANDING=1 -DLZ4_memcpy=service_lz4_memcpy \
-	-DLZ4_memmove=service_lz4_memmove -DLZ4_memset=service_lz4_memset \
-	-isystem $(shell $(CC) -print-file-name=include)
-AS11_PAYLOAD_EXTRA_OBJECTS_as11_fgbl_service_extension := as11_fgbl_lz4
-AS11_PAYLOAD_LDFLAGS_as11_fgbl_service_extension := --gc-sections
+	$(AS11_PAYLOAD_CFLAGS_as11_fgbl_service_extension) \
+	-DLZ4_FREESTANDING=1 -DLZ4_memcpy=memcpy -DLZ4_memmove=memmove -DLZ4_memset=memset
+AS11_FGBL_CORE_SOURCES := $(AS11_FGBL_CORE_MODULES:%=$(AS11_FGBL_CORE)/src/%.c)
+AS11_FGBL_MODULE_OBJECTS := $(AS11_FGBL_CORE_MODULES:%=$(BUILD)/as11_fgbl_core_%.o)
+AS11_FGBL_CORE_OBJECTS := $(BUILD)/as11_fgbl_lz4.o $(AS11_FGBL_MODULE_OBJECTS)
+AS11_FGBL_SERVICE_OBJECTS := $(AS11_FGBL_CORE_OBJECTS) $(foreach v,$(AS11_FGBL_PAYLOAD_VERSIONS),$(BUILD)/as11_fgbl_service_extension_$(v).o)
+AS11_PAYLOAD_EXTRA_DEPS_as11_fgbl_service_extension := $(AS11_FGBL_CORE_OBJECTS) $(AS11_FGBL_EXTENSION_LD)
+AS11_PAYLOAD_LDFLAGS_as11_fgbl_service_extension := --gc-sections -T $(AS11_FGBL_EXTENSION_LD)
 
 AS11_CFLAGS := \
 	-g \
@@ -97,7 +112,11 @@ AS11_NOR_READER_CFLAGS := \
 	-Wno-unused-parameter \
 	-Wno-unused-variable
 
-$(eval $(call compiler_config,as11,CC AS AS11_CFLAGS $(sort $(filter AS11_PAYLOAD_CFLAGS_%,$(.VARIABLES)))))
+# Changing the core checkout only invalidates objects that use its headers.
+AS11_PAYLOAD_FLAGS := $(sort $(filter AS11_PAYLOAD_CFLAGS_%,$(.VARIABLES)))
+AS11_SERVICE_FLAGS := AS11_FGBL_CORE_PIN AS11_PAYLOAD_CFLAGS_as11_fgbl_service_extension AS11_PAYLOAD_CFLAGS_as11_fgbl_lz4
+$(eval $(call compiler_config,as11,CC AS AS11_CFLAGS $(filter-out $(AS11_SERVICE_FLAGS),$(AS11_PAYLOAD_FLAGS))))
+$(eval $(call compiler_config,as11-service,$(AS11_SERVICE_FLAGS)))
 $(eval $(call compiler_config,as11-nor,CC AS11_NOR_READER_CFLAGS))
 
 # Probe sizes feed the code-cave allocator for each region and version.
@@ -152,12 +171,49 @@ endef
 
 $(foreach v,$(AS11_PAYLOAD_VERSIONS),$(eval $(call AS11_VERSIONED_OBJECTS_template,$(v))))
 
+# Updating the gitlink and building against it must run in separate invocations.
+ifneq ($(filter update-service-core,$(MAKECMDGOALS)),)
+ifneq ($(MAKECMDGOALS),update-service-core)
+$(error Run make update-service-core separately)
+endif
+ifneq ($(origin FGBL_SERVICE_CORE),file)
+$(error Unset FGBL_SERVICE_CORE before updating the submodule)
+endif
+endif
+
+.PHONY: update-service-core
+update-service-core:
+	@python3 python/lib/service_core.py update "$(FGBL_SERVICE_CORE)" "$(AS11_FGBL_CORE_PIN)"
+
+# Common hard-float objects are independent of the native updater version.
+# GCC -MP covers headers. Also tolerate removing a previous source checkout.
+$(AS11_FGBL_MODULE_OBJECTS): $(BUILD)/as11_fgbl_core_%.o: $(AS11_FGBL_CORE)/src/%.c \
+		Makefile Makefile.as11 $(BUILD)/as11.flags | $(BUILD)
+	$(CC) $(AS11_CFLAGS) $(AS11_PAYLOAD_CFLAGS_as11_fgbl_service_extension) $(DEPFLAGS) -c -o $@ $<
+	@printf '%s:\n' '$<' >> $(basename $@).d
+
+$(BUILD)/as11_fgbl_lz4.o: $(SRC)/as11/fgbl_lz4.c Makefile Makefile.as11 $(BUILD)/as11.flags | $(BUILD)
+	$(CC) $(AS11_CFLAGS) $(AS11_PAYLOAD_CFLAGS_as11_fgbl_lz4) $(DEPFLAGS) -c -o $@ $<
+
+$(AS11_FGBL_SERVICE_OBJECTS): $(BUILD)/as11-service.flags
+
+# Make knows which sources a fresh checkout supplies. Rebuild all service
+# objects after a switch, even if a header was missing when Make started.
+ifneq ($(AS11_FGBL_CORE_PIN),$(AS11_FGBL_CORE_HEAD))
+.PHONY: checkout-service-core
+$(AS11_FGBL_CORE_SOURCES): | checkout-service-core
+$(AS11_FGBL_SERVICE_OBJECTS): checkout-service-core
+
+checkout-service-core:
+	@python3 python/lib/service_core.py checkout "$(FGBL_SERVICE_CORE)" "$(AS11_FGBL_CORE_PIN)"
+endif
+
 # Probe links derive runtime addresses from storage mappings; final links use
 # the allocator-selected runtime address and must retain the probed size.
 # $(1): payload, $(2): version, $(3): region, $(4): stubs, $(5): layout
 define AS11_PAYLOAD_template
 $$(BUILD)/$(1)_$(2).probe.elf: $$(BUILD)/$(1)_$(2).o $(strip $(4)) \
-		$$(call as11_payload_extra_objs,$(1),$(2)) \
+		$$(AS11_PAYLOAD_EXTRA_DEPS_$(1)) \
 		$$(SRC)/as11_code_caves.tsv Makefile Makefile.as11 | $$(BUILD)
 	@set -e; mapping=$$$$(awk -v version="$(2)" -v region="$(strip $(3))" \
 		'$$$$1 == version && $$$$2 == region { print $$$$3, $$$$5, $$$$6; found=1; exit } END { if (!found) exit 1 }' \
@@ -172,7 +228,7 @@ $$(BUILD)/$(1)_$(2).probe.bin: $$(BUILD)/$(1)_$(2).probe.elf
 	$$(OBJCOPY) -O binary $$< $$@
 
 $$(BUILD)/$(1)_$(2).elf: $$(BUILD)/$(1)_$(2).o $(strip $(4)) \
-		$$(call as11_payload_extra_objs,$(1),$(2)) $(strip $(5)) | $$(BUILD)
+		$$(AS11_PAYLOAD_EXTRA_DEPS_$(1)) $(strip $(5)) | $$(BUILD)
 	@set -e; addr=$$$$($(call as11_layout_field,$(1),2,$(strip $(5)))); \
 	$$(LD) --nostdlib --no-dynamic-linker $$(AS11_PAYLOAD_LDFLAGS_$(1)) \
 		--Ttext $$$$addr --entry start --sort-section=name \

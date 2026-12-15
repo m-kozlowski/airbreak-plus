@@ -1630,7 +1630,9 @@ def cmd_service(args) -> int:
                 if enforced:
                     apcx_key_digests = security.public_key_digests
             elif enforced:
-                enforced = client.security_info(timeout=args.timeout).boot_signatures_enforced
+                security = client.security_info(timeout=args.timeout)
+                enforced = (security.boot_signatures_enforced if "FGBL" in target_region.blocks
+                            else security.apcx_signatures_required)
             signatures = SignaturePolicy.ENFORCE
             if enforced is False and (
                 "FGBL" not in target_region.blocks or service_flash.has_boot_signature_bypass()
@@ -1738,19 +1740,26 @@ def _print_service_security(info) -> None:
     state = {True: "yes", False: "no", None: "unknown"}
     print(f"SECURITY enabled:        {state[info.security_enabled]}")
     print(f"FGBL protected:          {state[info.fgbl_secure]}")
-    if info.policy is None:
+    if info.fgbl_replacement is not None:
+        requirement = {True: "required", False: "not required", None: "unknown"}
+        print(f"FGBL signature:          {requirement[info.fgbl_signature_required]}")
+        print(f"CONF/APPL signatures:    {requirement[info.apcx_signatures_required]}")
+    elif info.policy is None:
         print(f"Boot signatures enforced: {state[info.boot_signatures_enforced]}")
     else:
         print(f"CONF/APPL signatures:    {'required' if info.apcx_signatures_required else 'not required'}")
     print(f"OTA0006 signature:       {info.ota0006_signature_policy.replace('_', ' ')}")
-    if info.policy is None:
+    replacement = info.fgbl_replacement
+    if replacement is None and info.policy is not None:
+        replacement = tuple("disallowed" if info.policy & mask else "allowed" for mask in
+                            (OpenFgblPolicy.DISALLOW_OTA0005_FGBL, OpenFgblPolicy.DISALLOW_OTA0006_FGBL))
+    if replacement is None:
         digest = info.public_key_sha256
         print(f"Public key SHA-256:      {digest.hex() if digest is not None else 'unavailable'}")
         return
     print("Bootloader replacement:")
-    for fmt, mask in (("0005", OpenFgblPolicy.DISALLOW_OTA0005_FGBL),
-                      ("0006", OpenFgblPolicy.DISALLOW_OTA0006_FGBL)):
-        print(f"  OTA {fmt}:              {'disallowed' if info.policy & mask else 'allowed'}")
+    for fmt, status in zip(("0005", "0006"), replacement):
+        print(f"  OTA {fmt}:              {status}")
     print("Trusted keys:" if info.public_key_digests else "Trusted keys:            none")
     for index, digest in enumerate(info.public_key_digests):
         print(f"  [{index}] SKF 0x{fgbl_skf(digest):08x}{' (primary)' if index == 0 else ''}")

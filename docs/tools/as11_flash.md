@@ -353,6 +353,7 @@ TCP bridge. OpenFGBL provides the service directly. Stock FGBL requires
 |---------|-----------|
 | `enter` | Enter service mode, or report an already-running service |
 | `info` | Report service identity |
+| `security-info` | Report current protection, signature requirements and public key digests |
 | `reset` | Leave service mode and reset |
 | `flash` | Program selected firmware regions and reset |
 | `read-flash` / `write-flash` | Read/write internal flash |
@@ -392,11 +393,18 @@ as11_flash.py -d can:/dev/ttyACM0 service enter
 
 ```text
 service info [--timeout SECONDS]
+service security-info [--timeout SECONDS]
 service reset [--timeout SECONDS]
 ```
 
 `info` reports the service version and bootloader build ID without accessing
 storage. Release Start/Stop before `reset` to request a normal boot.
+
+`security-info` reads the current hardware flags and the running
+bootloader's policy. With service 0.16.0 or later it shows separate
+FGBL and CONF/APPL signature requirements and whether each OTA format
+allows bootloader replacement. Older services provide a subset of these
+fields. A missing value is reported as unknown.
 
 | Option | Meaning | Default |
 |--------|---------|---------|

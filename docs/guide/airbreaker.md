@@ -24,7 +24,7 @@ see the [Air10 quickstart](quickstart.md) or [Air11 quickstart](as11/quickstart.
 |------|-----|
 | An original firmware image: `stm32.bin` for Air10 or `as11.bin` for Air11 | The patcher starts from the original. Follow the quickstart for your device |
 | Python 3.10 or newer with tkinter | Runs the window |
-| `make`, `python3` and `arm-none-eabi-gcc` | Build the image. On Windows they live in [WSL](wsl_setup.md) |
+| `make`, `python3` and `arm-none-eabi-gcc`, plus Git for [Air11 builds](as11/patching.md#prerequisites) | Build the image. On Windows they live in [WSL](wsl_setup.md) |
 | A [connection](#connections) to the device | Only for the Flash device section |
 
 You can build without any hardware. Only the Flash device section needs a

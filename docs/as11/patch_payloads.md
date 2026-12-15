@@ -73,6 +73,10 @@ as11_custom_settings            0x081DC8A8   1184  0x081DCD48   0x081DC8A8   0x0
 as11_screen_keep_awake          0x081DCD48   836   0x081DD08C   0x081DCD48   0x081DD08C
 ```
 
+`make as11` and `make as11-binaries` check out the pinned revision of
+`patches/as11/fgbl-service-core`. To use a separate checkout for the
+service and LZ4, pass `FGBL_SERVICE_CORE=~/src/fgbl-service-core` to Make.
+
 Build all Air11 payloads and inspect a layout with:
 
 ```bash

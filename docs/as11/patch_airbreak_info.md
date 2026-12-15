@@ -1,13 +1,12 @@
 # AirbreakInfo
 
-`patch-airbreak-info` adds the read-only `AirbreakInfo` root to JSON RPC through
-the shared RPC dispatcher. It identifies the Airbreak build and
-describes changes whose runtime meaning is not represented by the stock
-firmware identity. It also adds `OpenFgblVersion`, which identifies an
-OpenFGBL bootloader.
+`patch-airbreak-info` adds the read-only `AirbreakInfo` root to JSON RPC.
+It identifies the Airbreak build and describes how the patches change
+the meaning of stock DataItems. Two separate read-only roots report the
+[OpenFGBL version and policy](#openfgbl-version-and-policy).
 
-Query `AirbreakInfo` with the normal `Get` method. `_SID` remains the source
-for the stock firmware identity:
+Use [`Get`](rpc_protocol.md#get) to read `AirbreakInfo` alongside the stock
+firmware identity in `_SID`.
 
 ```bash
 ./python/as11_config.py -d can:/dev/ttyACM0 get AirbreakInfo _SID
@@ -50,12 +49,24 @@ Otherwise it records `git describe --tags --always --dirty`; builds made
 without repository metadata use `unknown`. `builtAt` uses the current
 UTC time or `SOURCE_DATE_EPOCH` when reproducible build input is supplied.
 
-## Bootloader version
+## OpenFGBL version and policy
 
-OpenFGBL and stock FGBL 1.1.0 both supply the legacy version
-`1.1.0.736edbdfd` to APPL. To tell them apart, use `Get OpenFgblVersion`: it
-returns the running OpenFGBL version as a string, such as `"0.3.0"`.
+Use `Get` to read `OpenFgblVersion` and `OpenFgblPolicy` directly. The patch
+exposes both roots when the 12-byte manifest at ITCM address `0x0000fef0`
+starts with the eight ASCII bytes `OpenFGBL`.
 
-The object is available when the 12-byte manifest at ITCM `0x0000fef0`,
-immediately before the ResMed boot-info area, starts with `OpenFGBL`.
-The next three bytes give the major, minor and patch versions.
+| Root | JSON type | Manifest offset | Meaning |
+|------|-----------|-----------------|---------|
+| `OpenFgblVersion` | string | `0x08..0x0a` | Running OpenFGBL version in `major.minor.patch` form |
+| `OpenFgblPolicy` | integer | `0x0b` | Bitmask of signature requirements and OTA restrictions on bootloader replacement |
+
+The [policy bits][policy] match the OpenFGBL-specific `SECURITY_INFO`
+reply. Zero means all four policy switches are off. If the root is
+unavailable, the policy is unknown.
+
+[`GetVersion`](rpc_protocol.md#getversion) reports a compatibility ID in
+`BootloaderIdentifier`. OpenFGBL supplies `2.1.0.8046cc2bd` through
+boot-info. If the boot-info magic is absent, APPL reads the fallback ID
+`1.1.0.736edbdfd` from flash. Neither ID uniquely identifies OpenFGBL.
+
+[policy]: https://github.com/m-kozlowski/fgbl-service-core/blob/master/docs/protocol.md#security_info-0x09

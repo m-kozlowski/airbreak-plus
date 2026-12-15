@@ -34,7 +34,7 @@ service patch adds the read path.
 ## Requirements
 
 - a complete, unmodified 2 MiB Air11 reference image
-- the Airbreak build tools, including `arm-none-eabi-gcc`
+- the [Airbreak build tools](patching.md#prerequisites)
 - a [CAN connection](../../as11/can_connection.md)
 - an SWD programmer if bootloader recovery becomes necessary
 

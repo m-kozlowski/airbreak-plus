@@ -1,9 +1,9 @@
-/* Freestanding memory primitives used by the vendored LZ4 block codec. */
+/* Freestanding memory primitives for the service and its LZ4 block codec. */
 
-typedef unsigned int usize;
-typedef unsigned long uptr;
+#include <stddef.h>
+#include <stdint.h>
 
-void *service_lz4_memcpy(void *destination, const void *source, usize length)
+void *memcpy(void *destination, const void *source, size_t length)
 {
     unsigned char *dst = destination;
     const unsigned char *src = source;
@@ -14,7 +14,7 @@ void *service_lz4_memcpy(void *destination, const void *source, usize length)
     return destination;
 }
 
-void *service_lz4_memset(void *destination, int value, usize length)
+void *memset(void *destination, int value, size_t length)
 {
     unsigned char *dst = destination;
 
@@ -24,13 +24,13 @@ void *service_lz4_memset(void *destination, int value, usize length)
     return destination;
 }
 
-void *service_lz4_memmove(void *destination, const void *source, usize length)
+void *memmove(void *destination, const void *source, size_t length)
 {
     unsigned char *dst = destination;
     const unsigned char *src = source;
 
-    if ((uptr)dst <= (uptr)src || (uptr)dst >= (uptr)src + length) {
-        return service_lz4_memcpy(destination, source, length);
+    if ((uintptr_t)dst <= (uintptr_t)src || (uintptr_t)dst >= (uintptr_t)src + length) {
+        return memcpy(destination, source, length);
     }
     while (length-- != 0u) {
         dst[length] = src[length];
@@ -38,4 +38,4 @@ void *service_lz4_memmove(void *destination, const void *source, usize length)
     return destination;
 }
 
-#include "lz4/lz4.c"
+#include "lz4.c"
