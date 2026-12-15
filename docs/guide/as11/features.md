@@ -126,8 +126,8 @@ unaffected.
 
 ## Cellular Downloads (Optional)
 
-The cellular-download patch adds `AirbreakDownload` to RPC, allowing a supplied
-HTTP URL to be downloaded through the cellular modem into firmware-update
+The [AirbreakDownload](../../as11/patch_cellular_download.md) RPC object
+downloads a file from an HTTP URL over the cellular modem into firmware-update
 storage. The patch is disabled by default.
 
 ## Time Zone
