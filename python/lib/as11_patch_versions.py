@@ -80,11 +80,7 @@ AS11_PATCH_VERSIONS = {
                 "before": "18b9",
                 "after": "00bf",
             },
-            "suppress_apply": {
-                "address": 0x080DAFA4,
-                "before": "0322",
-                "after": "0222",
-            },
+            "apply_file_vtable_slot": 0x08199054,
         },
         "rpc_dispatcher": {
             "init_entry": 0x0817EE14,
@@ -140,11 +136,7 @@ AS11_PATCH_VERSIONS = {
                 "before": "50b9",
                 "after": "00bf",
             },
-            "suppress_apply": {
-                "address": 0x080DE780,
-                "before": "0322",
-                "after": "0222",
-            },
+            "apply_file_vtable_slot": 0x081A5A64,
         },
         "rpc_dispatcher": {
             "init_entry": 0x08189C6C,
@@ -225,11 +217,7 @@ AS11_PATCH_VERSIONS = {
                 "before": "50b9",
                 "after": "00bf",
             },
-            "suppress_apply": {
-                "address": 0x080E0E18,
-                "before": "0322",
-                "after": "0222",
-            },
+            "apply_file_vtable_slot": 0x081AA8D4,
         },
         "rpc_dispatcher": {
             "init_entry": 0x0818E21C,
@@ -327,11 +315,7 @@ AS11_PATCH_VERSIONS = {
                 "before": "50b9",
                 "after": "00bf",
             },
-            "suppress_apply": {
-                "address": 0x080E16C8,
-                "before": "0322",
-                "after": "0222",
-            },
+            "apply_file_vtable_slot": 0x081AC6CC,
         },
         "rpc_dispatcher": {
             "init_entry": 0x08190614,
@@ -447,11 +431,7 @@ AS11_PATCH_VERSIONS = {
                 "before": "50b9",
                 "after": "00bf",
             },
-            "suppress_apply": {
-                "address": 0x080E1E00,
-                "before": "0322",
-                "after": "0222",
-            },
+            "apply_file_vtable_slot": 0x081AD6BC,
         },
         "rpc_dispatcher": {
             "init_entry": 0x081916DC,
@@ -568,11 +548,7 @@ AS11_PATCH_VERSIONS = {
                 "before": "80b9",
                 "after": "00bf",
             },
-            "suppress_apply": {
-                "address": 0x080E3140,
-                "before": "0322",
-                "after": "0222",
-            },
+            "apply_file_vtable_slot": 0x081B0844,
         },
         "rpc_dispatcher": {
             "init_entry": 0x08194100,
@@ -717,11 +693,7 @@ AS11_PATCH_VERSIONS = {
                 "before": "80b9",
                 "after": "00bf",
             },
-            "suppress_apply": {
-                "address": 0x080E323C,
-                "before": "0322",
-                "after": "0222",
-            },
+            "apply_file_vtable_slot": 0x081B086C,
         },
         "rpc_dispatcher": {
             "init_entry": 0x08193FB0,

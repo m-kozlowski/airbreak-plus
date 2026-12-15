@@ -250,6 +250,7 @@ AS11_HEADER_CLOCK_PAYLOAD = "as11_header_clock"
 AS11_AIRBREAK_INFO_PAYLOAD = "as11_airbreak_info"
 
 AS11_CELLULAR_DOWNLOAD_PAYLOAD = "as11_cellular_download"
+AS11_CLOUD_STAGE_PAYLOAD = "as11_cloud_stage"
 AS11_SCREEN_KEEP_AWAKE_PAYLOAD = "as11_screen_keep_awake"
 AS11_SCROLL_ANIMATION_PAYLOAD = "as11_scroll_animation"
 AS11_FLOW_WAVE_PAYLOAD = "as11_flow_wave"
@@ -1867,21 +1868,28 @@ class S11FirmwarePatches(CompiledPayloadMixin):
 
         if self.cloud_firmware_change_mode == "metadata":
             site = version["suppress_download"]
-            # cbnz r0, accepted_flow_generator -> nop
-            # FirmwareChange parsing still stores UPGRD_TYPE=FG and the full
-            # download metadata, but the file-fetcher rejects that type.
-            summary = "metadata stored; download disabled"
-        else:
-            site = version["suppress_apply"]
-            # movs r2, #3 (ApplyUpgrade) -> movs r2, #2 (CheckUpgradeFile)
-            # The downloaded file is checked again, then the stock success
-            # path completes without applying it.
-            summary = "download enabled; apply disabled"
+            changed = self.asf.patch_exact(site["address"], site["before"], site["after"])
+            return PatchOutcome.ok("metadata stored; download disabled" if changed else "already configured")
 
-        changed = self.asf.patch_exact(
-            site["address"], site["before"], site["after"]
+        # ApplyFile owns both the transition from CheckFile and the callback
+        # that normally sends a successful download to the upgrade checker.
+        data, ver, elf_path = self._load_versioned_payload(AS11_CLOUD_STAGE_PAYLOAD)
+        payload = self._validate_payload(AS11_CLOUD_STAGE_PAYLOAD, data)
+        original = struct.pack(
+            "<II",
+            self._elf_symbol_addr(elf_path, "upgrade_state_apply_file_reported") | 1,
+            self._elf_symbol_addr(elf_path, "upgrade_state_apply_file_enter") | 1,
         )
-        return PatchOutcome.ok(summary if changed else "already configured")
+        staged = struct.pack(
+            "<II",
+            self._elf_symbol_addr(elf_path, "cloud_stage_reported") | 1,
+            self._elf_symbol_addr(elf_path, "start") | 1,
+        )
+        changed = self.asf.patch_exact(version["apply_file_vtable_slot"], original, staged)
+        flash, _ = self._install_payload(payload)
+        print("  Cloud staging: build/%s_%s.bin (%dB) at 0x%08X" % (
+            AS11_CLOUD_STAGE_PAYLOAD, ver, len(data), flash))
+        return PatchOutcome.ok("download enabled; apply disabled" if changed else "already configured")
 
     def cellular_download(self):
         """Expose native cellular HTTP downloads through AirbreakDownload."""

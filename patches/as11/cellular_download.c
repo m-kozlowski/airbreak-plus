@@ -1,6 +1,6 @@
 /* Download an HTTP resource through the native cellular FileFetcher. */
 
-#include "stubs.h"
+#include "file_fetcher.h"
 #include "rpc_object.h"
 
 #define URL_HOST_CAPACITY 128u
@@ -19,12 +19,6 @@ enum download_state {
 };
 
 typedef int (*config_get_int_t)(void *self, const char *key);
-typedef int (*config_equals_t)(void *self, const char *key, const char *value);
-typedef void (*config_set_t)(void *self, const char *key, const char *value);
-
-typedef struct {
-    const void **vtable;
-} native_object_t;
 
 typedef struct {
     const void *vtable;
@@ -38,24 +32,6 @@ typedef struct {
     unsigned char started;
 } gfile_fetcher_task_t;
 
-/* Native ModemFota layout shared by APPX 8.6/8.7. */
-typedef struct {
-    const void *vtable;
-    const void **http_vtable;
-    void *logger;
-    void *config;
-    native_object_t *http_client;
-    void *file_receiver;
-    unsigned int bytes_received;
-} modem_fota_t;
-
-typedef struct {
-    unsigned char reserved[0x0Cu];
-    void *config;
-    unsigned char storage[0x28u];
-    modem_fota_t fota;
-} upgrade_command_executor_t;
-
 typedef struct {
     char url[URL_CAPACITY];
     unsigned int host_end;
@@ -68,16 +44,8 @@ typedef struct {
 volatile const unsigned int cellular_download_task_pointer_slot
     __attribute__((used, section(".rodata.params"))) = 0xFFFFFFFFu;
 
-static const char key_path[] = "UPGRD_PATH";
-static const char key_host[] = "UPGRD_HOST";
-static const char key_port[] = "UPGRD_PORT";
-static const char key_protocol[] = "UPGRD_HTTPS";
-static const char key_type[] = "UPGRD_TYPE";
-static const char key_size[] = "UPGRD_SIZE";
 static const char key_hash[] = "UPGRD_HASH";
-static const char key_status[] = "UPGRD_STATUS_URI";
 static const char key_bytes_stored[] = "UPGRD_BYTES_STORED";
-static const char key_start_time[] = "UPGRD_START_TIME";
 static const char key_state[] = "UPGRD_STATE";
 
 static const char marker_queued[] = "airbreak:queued";
@@ -88,22 +56,10 @@ static const char marker_error[] = "airbreak:error";
 static const char marker_retryable[] = "abR";
 static const char marker_starting[] = "abS";
 
-static void config_set(void *config, const char *key, const char *value)
-{
-    const void **vtable = ((native_object_t *)config)->vtable;
-    ((config_set_t)vtable[2])(config, key, value);
-}
-
 static int config_get_int(void *config, const char *key)
 {
     const void **vtable = ((native_object_t *)config)->vtable;
     return ((config_get_int_t)vtable[4])(config, key);
-}
-
-static int config_equals(void *config, const char *key, const char *value)
-{
-    const void **vtable = ((native_object_t *)config)->vtable;
-    return ((config_equals_t)vtable[7])(config, key, value);
 }
 
 static gfile_fetcher_task_t *download_task(void *context)
@@ -538,10 +494,7 @@ int cellular_download_can_start(gfile_fetcher_control_t *control)
 
 static void finish_local_request(void *config)
 {
-    config_set(config, key_path, "");
-    config_set(config, key_host, "");
-    config_set(config, key_port, "");
-    config_set(config, key_protocol, "");
+    file_fetcher_clear_source(config);
     config_set(config, key_type, "");
     config_set(config, key_hash, "");
 }
@@ -583,11 +536,7 @@ void cellular_download_set_state(void *executor, unsigned int state)
                 finish_local_request(config);
         }
         if (state == 3u || state == 5u) {
-            /* Native success arms ApplyUpgrade. Release FileFetcher through
-             * its failure callback; the local result is already in CamlData.
-             */
-            upgrade_command_executor_reset(executor);
-            upgrade_command_executor_notify_result(executor, 1u);
+            file_fetcher_release(object);
             return;
         }
     }

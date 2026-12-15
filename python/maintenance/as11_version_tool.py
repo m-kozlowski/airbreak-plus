@@ -1785,12 +1785,11 @@ def resolve_timezone_write_candidates(
 def resolve_cloud_firmware_change_candidates(
         target_data: bytes,
         matcher: AddressMatcher,
-        reference: dict) -> CloudFirmwareChangeCandidates:
-    """Locate the download and apply gates in the cloud-upgrade path."""
+        reference: dict,
+        stubs: dict[str, AddressResult]) -> CloudFirmwareChangeCandidates:
+    """Locate the download gate and the ApplyFile callback pair."""
     download_source = reference["suppress_download"]["address"]
-    apply_source = reference["suppress_apply"]["address"]
     download_direct = matcher.site(download_source)
-    apply_direct = matcher.site(apply_source)
 
     def literal_is(address: int | None, value: bytes) -> bool:
         if address is None:
@@ -1861,39 +1860,38 @@ def resolve_cloud_firmware_change_candidates(
             tuple(download_matches) or download_direct.alternatives,
         )
 
-    # The common OTA storage wrapper has adjacent CheckUpgradeFile and
-    # ApplyUpgrade selectors. Both branch to the same operation dispatcher.
-    apply_matches = []
-    for off in range(APPX_BASE, len(target_data) - 8, 2):
-        if (target_data[off:off + 2] != bytes.fromhex("0222") or
-                target_data[off + 4:off + 6] != bytes.fromhex("0322")):
-            continue
-        check_branch = thumb16_branch_target(
-            target_data, FLASH_BASE + off + 2
-        )
-        apply_branch = thumb16_branch_target(
-            target_data, FLASH_BASE + off + 6
-        )
-        if check_branch is not None and check_branch == apply_branch:
-            apply_matches.append(FLASH_BASE + off + 4)
-    if len(apply_matches) == 1:
-        apply = apply_matches[0]
-        evidence = "adjacent CheckUpgradeFile and ApplyUpgrade selectors"
-        if apply_direct.address == apply or apply in apply_direct.alternatives:
-            evidence += "; generic site transfer agrees"
-        apply_result = AddressResult(apply_source, apply, "strong", evidence)
-    else:
-        apply_result = AddressResult(
-            apply_source,
-            None,
-            "missing",
-            "found %d ApplyUpgrade selectors" % len(apply_matches),
-            tuple(apply_matches) or apply_direct.alternatives,
-        )
+    # ApplyFile::enter tail-calls the Set(OtaUpgradeStatus=Apply) wrapper.
+    # CheckFile::enter has the same body but selects the preceding operation.
+    source_slot = reference["apply_file_vtable_slot"]
+    enter = "upgrade_state_apply_file_enter"
+    reported = "upgrade_state_apply_file_reported"
+    entry = resolve_vtable_slot(target_data, source_slot + 4, stubs, enter)
+    if entry.address is not None:
+        selector = thumb2_bw_target(target_data, stubs[enter].address + 6)
+        dispatcher = thumb16_branch_target(target_data, selector + 2) if selector is not None else None
+        if (dispatcher is None or not literal_is(selector, b"\x03\x22") or
+                not literal_is(selector - 4, b"\x02\x22") or
+                thumb16_branch_target(target_data, selector - 2) != dispatcher):
+            entry = AddressResult(source_slot + 4, None, "missing", "unexpected ApplyFile storage selector")
+
+    # This short callback is ambiguous on its own. Confirm the transition
+    # to Done (state 6) and the executor's set_state prologue at its target.
+    if entry.address is not None:
+        callback = struct.unpack_from("<I", target_data, entry.address - 4 - FLASH_BASE)[0] - 1
+        set_state = thumb2_bw_target(target_data, callback + 4)
+        if literal_is(callback, b"\xc0\x68\x06\x21") and literal_is(set_state, b"\x73\xb5\x04\x46\x01\xa9"):
+            stubs[reported] = AddressResult(
+                stubs[reported].source_address, callback, entry.quality, "ApplyFile status callback advances to Done"
+            )
+        else:
+            stubs[reported] = AddressResult(
+                stubs[reported].source_address, None, "missing", "unexpected ApplyFile status callback"
+            )
+    pair = resolve_vtable_slot(target_data, source_slot, stubs, reported, entry, -4)
 
     return CloudFirmwareChangeCandidates({
         "suppress_download": download_result,
-        "suppress_apply": apply_result,
+        "apply_file_vtable_slot": pair,
     })
 
 
@@ -1938,7 +1936,7 @@ def resolve_port_candidates(
         if name in stubs:
             stubs[name] = confirm_from_callers(matcher, stubs[name])
     cloud_firmware_change = resolve_cloud_firmware_change_candidates(
-        target_fw.data, matcher, reference["cloud_firmware_change"]
+        target_fw.data, matcher, reference["cloud_firmware_change"], stubs
     )
     cellular_download = (
         resolve_cellular_download_candidates(
@@ -2167,26 +2165,21 @@ def self_check_candidates(
 
     cloud_expected = expected_version.get("cloud_firmware_change")
     if cloud_expected is not None:
-        for name in ("suppress_download", "suppress_apply"):
-            expected_site = cloud_expected[name]
-            result = candidates.cloud_firmware_change.sites[name]
+        gate = candidates.cloud_firmware_change.sites["suppress_download"]
+        for field, value in (("address", gate.address),
+                             ("before", image_bytes_at(target_fw.data, gate.address, 2)),
+                             ("after", "00bf" if gate.address is not None else None)):
             checks.append(compare_candidate(
-                "cloud_firmware_change.%s" % name,
-                expected_site["address"],
-                CandidateValue(result.address, result.quality, result.evidence),
+                "cloud_firmware_change.suppress_download" + ("" if field == "address" else "_" + field),
+                cloud_expected["suppress_download"][field],
+                CandidateValue(value, gate.quality, gate.evidence),
             ))
-            before = image_bytes_at(target_fw.data, result.address, 2)
-            after = {"suppress_download": "00bf", "suppress_apply": "0222"}[name] if result.address is not None else None
-            for field, value in (("before", before), ("after", after)):
-                checks.append(compare_candidate(
-                    "cloud_firmware_change.%s_%s" % (name, field),
-                    expected_site[field],
-                    CandidateValue(
-                        value,
-                        result.quality,
-                        "bytes at the resolved cloud-upgrade site",
-                    ),
-                ))
+        slot = candidates.cloud_firmware_change.sites["apply_file_vtable_slot"]
+        checks.append(compare_candidate(
+            "cloud_firmware_change.apply_file_vtable_slot",
+            cloud_expected["apply_file_vtable_slot"],
+            CandidateValue(slot.address, slot.quality, slot.evidence),
+        ))
 
     cellular_expected = expected_version.get("cellular_download")
     if cellular_expected is not None:
@@ -2804,19 +2797,18 @@ def prepare(args) -> int:
         ))
     timezone_snippet_lines.append("    },")
 
-    cloud_snippet_lines = ["    \"cloud_firmware_change\": {"]
-    for name in ("suppress_download", "suppress_apply"):
-        result = cloud_firmware_change.sites[name]
-        before = image_bytes_at(target_fw.data, result.address, 2)
-        after = {"suppress_download": "00bf", "suppress_apply": "0222"}[name] if result.address is not None else None
-        cloud_snippet_lines.extend((
-            "        \"%s\": {" % name,
-            "            \"address\": %s," % format_address(result.address),
-            "            \"before\": %r," % (before or "TODO"),
-            "            \"after\": %r," % (after or "TODO"),
-            "        },",
-        ))
-    cloud_snippet_lines.append("    },")
+    gate = cloud_firmware_change.sites["suppress_download"].address
+    slot = cloud_firmware_change.sites["apply_file_vtable_slot"].address
+    cloud_snippet_lines = [
+        '    "cloud_firmware_change": {',
+        '        "suppress_download": {',
+        '            "address": %s,' % format_address(gate),
+        '            "before": %r,' % (image_bytes_at(target_fw.data, gate, 2) or "TODO"),
+        '            "after": %r,' % ("00bf" if gate is not None else "TODO"),
+        '        },',
+        '        "apply_file_vtable_slot": %s,' % format_address(slot),
+        '    },',
+    ]
 
     screen_keep_awake_snippet_lines = []
     if screen_keep_awake_sites is not None:
