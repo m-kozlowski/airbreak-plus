@@ -16,9 +16,11 @@ The TCP bridge performs CAN segmentation and flow control for its client.
 Service 0.10.0 accepts an empty SECURITY_INFO request and reports combined
 boot signature enforcement. Starting with 0.16.0, clients can request
 [separate policy fields](https://github.com/m-kozlowski/fgbl-service-core/blob/master/docs/protocol.md#security_info-0x09)
-with selector 1. INFO reports the running native FGBL build ID. Airbreak
-supports the eight common commands. OpenFGBL-specific commands return
-`BadCommand` on Airbreak.
+with selector 1. Service 0.17.0 adds
+[DIAGNOSTICS](https://github.com/m-kozlowski/fgbl-service-core/blob/master/docs/protocol.md#diagnostics-0x0a)
+for service entry details and on-demand checks. INFO reports the running
+native FGBL build ID. OpenFGBL-specific commands return `BadCommand` on
+Airbreak.
 
 ## AirCANnect TCP transport
 

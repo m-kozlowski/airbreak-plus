@@ -53,7 +53,7 @@ import os
 import re
 import sys
 import time
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum, auto
 from pathlib import Path
 
@@ -1566,14 +1566,13 @@ def _connect_service_or_enter(args, *, entry_timeout: float):
         transport.close()
         client, transport = build_service_client(args)
         try:
-            _service_enter(client, transport, entry_timeout=entry_timeout)
+            info = _service_enter(client, transport, entry_timeout=entry_timeout)
         except Exception:
             transport.close()
             raise
     else:
         print("Service mode already active.")
-        _print_service_identity(info)
-    return client, transport
+    return client, transport, info
 
 
 def cmd_service(args) -> int:
@@ -1586,15 +1585,35 @@ def cmd_service(args) -> int:
 
     if args.service_cmd in ("enter", "flash") or getattr(args, "enter", False):
         entry_timeout = args.timeout if args.service_cmd == "enter" else 30.0
-        client, transport = _connect_service_or_enter(
+        client, transport, info = _connect_service_or_enter(
             args, entry_timeout=entry_timeout
         )
     else:
         client, transport = build_service_client(args)
+        info = None
     try:
         if args.service_cmd == "info":
             info = client.info(timeout=args.timeout)
+        if info is not None:
             _print_service_identity(info)
+        if args.service_cmd in ("info", "enter"):
+            if info.supports_diagnostics:
+                _print_service_entry(client.entry_summary(timeout=args.timeout))
+            return 0
+
+        if args.service_cmd == "diagnostics":
+            info = client.info(timeout=args.timeout)
+            report = client.diagnostics(full=args.full, timeout=args.timeout)
+            if args.json:
+                print(json.dumps({
+                    "service_version": ".".join(map(str, info.service_version)),
+                    "fgbl_build_id": info.fgbl_build_id,
+                    "diagnostics": asdict(report),
+                }, indent=2))
+            else:
+                _print_service_identity(info)
+                _print_service_entry(report)
+                _print_service_checks(report.checks)
             return 0
 
         if args.service_cmd == "security-info":
@@ -1610,9 +1629,6 @@ def cmd_service(args) -> int:
                 print("OpenFGBL verified that FGBL protection is off.")
             client.reset(timeout=args.timeout)
             print("Reset requested. Verify protection with service security-info or _SBE after boot.")
-            return 0
-
-        if args.service_cmd == "enter":
             return 0
 
         if args.service_cmd == "flash":
@@ -1736,6 +1752,127 @@ def _print_service_identity(info) -> None:
     print(f"FGBL:    {info.fgbl_build_id}")
 
 
+_ENTRY_REASONS = {
+    0: "Unknown", 3: "Installed image check failed", 5: "Manual", 7: "Flash read failed",
+    8: "Watchdog setup failed", 9: "OTA installation failed", 10: "Flash protection failed",
+    11: "Boot limit reached", 12: "Supply monitor failed", 13: "Clock setup failed",
+}
+_DIAGNOSTIC_TARGETS = ("Unknown", "FGBL", "CONF", "APPL", "APCX", "FGCB")
+_DIAGNOSTIC_OPERATIONS = (
+    "Unknown", "Image check", "Preparation", "Erase", "Programming", "Verification",
+    "Supply monitoring", "Clock setup", "APPL handoff", "Watchdog setup", "Flash protection",
+)
+_DIAGNOSTIC_ERRORS = (
+    "Unknown", "CRC mismatch", "Invalid signature", "Read failure", "Not writable", "Erase failure",
+    "Write failure", "Read-back mismatch", "Timeout", "Setup failure", "Staged sector changed",
+)
+_CHECK_RESULTS = ("Not checked", "OK", "Invalid", "Read error", "Not required", "N/A", "Malformed")
+_RESET_FLAGS = {
+    17: "CPU", 19: "D1", 20: "D2", 21: "Brownout", 22: "Pin", 23: "Power-on",
+    24: "Software", 26: "IWDG1", 28: "WWDG1", 30: "Low power",
+}
+
+
+def _diagnostic_label(code: int, labels: tuple[str, ...]) -> str:
+    return labels[code] if code < len(labels) else f"Unknown ({code})"
+
+
+def _diagnostic_count(value: int, limit: int = 0xFFFF) -> str:
+    return f"{value}+" if value == limit else str(value)
+
+
+def _diagnostic_event(event) -> str:
+    parts = []
+    if event.operation:
+        parts.append(_diagnostic_label(event.operation, _DIAGNOSTIC_OPERATIONS))
+    if event.region:
+        parts.append(_diagnostic_label(event.region, _DIAGNOSTIC_TARGETS))
+    if event.address:
+        parts.append(f"at 0x{event.address:08X}")
+    if event.error:
+        error = _diagnostic_label(event.error, _DIAGNOSTIC_ERRORS)
+        parts.append(f"({error})" if parts else error)
+    return " ".join(parts)
+
+
+def _print_service_entry(report) -> None:
+    print(f"Entry:   {report.reason} ({_ENTRY_REASONS.get(report.reason, 'Unknown')})")
+    if report.target:
+        print(f"Target:  {_diagnostic_label(report.target, _DIAGNOSTIC_TARGETS)}")
+    if failure := _diagnostic_event(report.failure):
+        print(f"Failure: {failure}")
+    if report.retry_result:
+        result = _diagnostic_label(report.retry_result, ("None", "Successful", "Failed", "Interrupted"))
+        print(f"Retry:   {_diagnostic_event(report.retry)}")
+        print(f"         Result: {result}")
+    if report.nor_retries:
+        print(f"NOR CRC retries at boot: {_diagnostic_count(report.nor_retries)} "
+              f"({_diagnostic_count(report.nor_recovered)} recovered)")
+
+
+def _print_service_checks(checks) -> None:
+    def show(name, value):
+        print(f"  {name + ':':23s} {value}")
+
+    flags = checks.reset_flags
+    if flags != 0xFFFFFFFF or checks.boot_count != 0xFFFFFFFF:
+        print("\nBoot")
+    if flags != 0xFFFFFFFF:
+        labels = [label for bit, label in _RESET_FLAGS.items() if flags & (1 << bit)]
+        show("Reset flags", f"0x{flags:08X}" + (f" ({', '.join(labels)})" if labels else ""))
+    if checks.boot_count != 0xFFFFFFFF:
+        show("Boot counter", checks.boot_count)
+
+    print("\nInstalled firmware")
+    print(f"  {'Region':12s} {'CRC16':18s} RSA")
+    for region, code in checks.crc.items():
+        crc = _diagnostic_label(code, _CHECK_RESULTS)
+        rsa = _diagnostic_label(checks.rsa[region], _CHECK_RESULTS)
+        print(f"  {region:12s} {crc:18s} {rsa}")
+
+    print("\nHardware")
+    show("CPU clock", _diagnostic_label(checks.cpu, ("Unknown", "HSI 64 MHz", "PLL1P 200 MHz")))
+    show("FDCAN clock", _diagnostic_label(checks.fdcan, (
+        "Unknown", "HSE", "PLL1Q from HSE", "PLL1Q from HSI", "PLL2Q from HSI",
+    )))
+    show("FDCAN init failures", _diagnostic_count(checks.init_failures, 255))
+    if checks.first_timeout:
+        show("First FDCAN timeout", _diagnostic_label(checks.first_timeout, (
+            "None", "Leave clock stop", "Enter INIT", "Enable configuration", "Leave INIT", "Transmit",
+        )))
+    voltage = "Unavailable" if checks.supply_adc == 0xFFFF else f"{checks.supply_adc * 22 / 2199:.1f} V"
+    show("Supply voltage", voltage)
+    show("Write readiness", _diagnostic_label(checks.write_gate, (
+        "Unknown", "Ready", "Flash timing unconfirmed", "Voltage scaling unconfirmed",
+        "Low supply", "ADC unavailable", "Waiting for stable supply",
+    )))
+    sectors = [str(i) for i in range(16) if checks.failed_sectors & (1 << i)]
+    show("Failed flash sectors", ", ".join(sectors) or "None")
+
+    print("\nExternal storage")
+    show("NOR JEDEC ID", bytes(checks.jedec).hex(" ").upper() if any(checks.jedec) else "Unavailable")
+    show("Upgrade volume", _diagnostic_label(checks.volume, _CHECK_RESULTS))
+    file_status = {1: "Present", 2: "Missing"}.get(checks.file, _diagnostic_label(checks.file, _CHECK_RESULTS))
+    show("Upgrade file", file_status)
+    if checks.container:
+        show("Staged container", f"{checks.container:04d}")
+    if checks.staged_target:
+        show("Staged target", _diagnostic_label(checks.staged_target, _DIAGNOSTIC_TARGETS))
+    integrity = "Container integrity"
+    if checks.container == 5 and (checks.remaining == 2 or checks.integrity in (1, 2)):
+        integrity = "Container CRC32"
+    elif checks.container == 6 and checks.integrity in (1, 2, 4):
+        integrity = "Container RSA-PSS"
+    result = _diagnostic_label(checks.integrity, _CHECK_RESULTS)
+    if checks.remaining == 2:
+        result += " (use --full)"
+    show(integrity, result)
+    if checks.scan_retries:
+        show("NOR CRC retries", f"{_diagnostic_count(checks.scan_retries)} "
+             f"({_diagnostic_count(checks.scan_recovered)} recovered)")
+    show("OTA pending", _diagnostic_label(checks.pending, ("Unknown", "No", "Yes")))
+
+
 def _print_service_security(info) -> None:
     state = {True: "yes", False: "no", None: "unknown"}
     print(f"SECURITY enabled:        {state[info.security_enabled]}")
@@ -1766,13 +1903,11 @@ def _print_service_security(info) -> None:
         print(f"      SHA-256 {digest.hex()}")
 
 
-def _service_enter(client, transport, *, entry_timeout: float) -> None:
+def _service_enter(client, transport, *, entry_timeout: float):
     from as11_can_common import CanTxBufferFull
 
     if not hasattr(client, "raw_can"):
-        info = client.enter(timeout=entry_timeout + 5.0)
-        _print_service_identity(info)
-        return
+        return client.enter(timeout=entry_timeout + 5.0)
 
     request = build_request(
         "ResetDevice", {"type": "Fast"},
@@ -1799,8 +1934,7 @@ def _service_enter(client, transport, *, entry_timeout: float) -> None:
             time.sleep(0.0005)
 
     print(f"CAN entry burst (up to {entry_timeout:g} s)...")
-    info = client.info_during_activity(burst, timeout=entry_timeout)
-    _print_service_identity(info)
+    return client.info_during_activity(burst, timeout=entry_timeout)
 
 
 def _service_read_to_file(client, target: int, target_name: str,
@@ -2560,9 +2694,15 @@ def main(argv=None) -> int:
     _add_service_link_args(p_s, defaults=True)
     service_sub = p_s.add_subparsers(dest="service_cmd", required=True)
 
-    p_s_info = service_sub.add_parser("info", help="query service identity")
+    p_s_info = service_sub.add_parser("info", help="show service identity and entry reason")
     _add_device_args(p_s_info, show_help=False)
     _add_service_link_args(p_s_info, defaults=False)
+
+    p_s_diag = service_sub.add_parser("diagnostics", help="report service entry details and run read-only checks")
+    _add_device_args(p_s_diag, show_help=False)
+    _add_service_link_args(p_s_diag, defaults=False, timeout_help="diagnostic scan timeout (default: 30)")
+    p_s_diag.add_argument("--full", action="store_true", help="also scan the staged OTA payload on OpenFGBL")
+    p_s_diag.add_argument("--json", action="store_true", help="print the report as JSON with numeric codes")
 
     p_s_security = service_sub.add_parser("security-info", help="show flash protection and firmware signature requirements")
     _add_device_args(p_s_security, show_help=False)
@@ -2674,7 +2814,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     _explicit_device_spec(args)
     if args.cmd == "service" and args.timeout is None:
-        args.timeout = 30.0 if args.service_cmd == "enter" else 5.0
+        args.timeout = 30.0 if args.service_cmd in ("enter", "diagnostics") else 5.0
     if getattr(args, "debug", False):
         logging.getLogger().setLevel(logging.DEBUG)
 

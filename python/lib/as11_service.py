@@ -32,6 +32,7 @@ COMMAND_RESET = 0x06
 COMMAND_READ_LZ4 = 0x07
 COMMAND_WRITE_LZ4 = 0x08
 COMMAND_SECURITY_INFO = 0x09
+COMMAND_DIAGNOSTICS = 0x0A
 COMMAND_ENABLE_SECURITY = 0x0D
 COMMAND_DISABLE_SECURITY = 0x0E
 
@@ -86,6 +87,10 @@ ISOTP_MAX_PACKET_SIZE = 0xFFF
 _HEADER = struct.Struct("<BBBBHH")
 _CRC = struct.Struct("<H")
 _INFO = struct.Struct("<BBB16s")
+_DIAGNOSTICS_VERSION = (0, 17, 0)
+_DIAGNOSTICS_ENTRY = struct.Struct("<4B8s8sHH")
+_DIAGNOSTICS_EVENT = struct.Struct("<3BxI")
+_DIAGNOSTICS_CHECKS = struct.Struct("<IIHH6B3s3s3s5BHHB3x")
 _SECURITY_FLAGS = struct.Struct("<BBBB")
 _UNIFIED_SECURITY_VERSION = (0, 16, 0)
 _UNIFIED_SECURITY_SELECTOR = b"\x01"
@@ -132,6 +137,56 @@ class ServicePacket:
 class ServiceInfo:
     service_version: tuple[int, int, int]
     fgbl_build_id: str
+
+    @property
+    def supports_diagnostics(self) -> bool:
+        return self.service_version >= _DIAGNOSTICS_VERSION
+
+
+@dataclass(frozen=True)
+class DiagnosticEvent:
+    operation: int
+    error: int
+    region: int
+    address: int
+
+
+@dataclass(frozen=True)
+class DiagnosticChecks:
+    reset_flags: int
+    boot_count: int
+    failed_sectors: int
+    supply_adc: int
+    cpu: int
+    fdcan: int
+    init_failures: int
+    first_timeout: int
+    write_gate: int
+    pending: int
+    crc: dict[str, int]
+    rsa: dict[str, int]
+    jedec: tuple[int, int, int]
+    volume: int
+    file: int
+    container: int
+    staged_target: int
+    integrity: int
+    scan_retries: int
+    scan_recovered: int
+    remaining: int
+
+
+@dataclass(frozen=True)
+class ServiceDiagnostics:
+    format: int
+    reason: int
+    target: int
+    retry_result: int
+    failure: DiagnosticEvent
+    retry: DiagnosticEvent
+    nor_retries: int
+    nor_recovered: int
+    checks: DiagnosticChecks | None
 
 
 @dataclass(frozen=True)
@@ -210,6 +265,56 @@ class _ServiceClient:
             fgbl_build_id=build_id,
         )
         return self._identity
+
+    def entry_summary(self, *, timeout: float = 5.0) -> ServiceDiagnostics:
+        """Read the recorded service entry details without scanning storage."""
+        return self._diagnostic_request(0, timeout=timeout)
+
+    def diagnostics(self, *, full: bool = False, timeout: float = 30.0) -> ServiceDiagnostics:
+        """Run service checks. A full scan also reads the staged OTA payload."""
+        deadline = time.monotonic() + timeout
+        for step in range(128):
+            time_left = deadline - time.monotonic()
+            if time_left <= 0:
+                raise TimeoutError("service diagnostics timed out")
+            report = self._diagnostic_request(1 if step == 0 else 2, timeout=time_left)
+            assert report.checks is not None
+            remaining = report.checks.remaining
+            if remaining == 0 or (remaining == 2 and not full):
+                return report
+            if remaining not in (1, 2):
+                raise FramingError(f"invalid DIAGNOSTICS remaining work code {remaining}")
+        raise FramingError("service diagnostics exceeded 128 requests")
+
+    def _diagnostic_request(self, selector: int, *, timeout: float) -> ServiceDiagnostics:
+        identity = self._identity or self.info(timeout=timeout)
+        if not identity.supports_diagnostics:
+            raise TransportError("diagnostics requires service 0.17.0 or later")
+        payload = self.request(COMMAND_DIAGNOSTICS, bytes([selector]), timeout=timeout)
+        size = _DIAGNOSTICS_ENTRY.size + (_DIAGNOSTICS_CHECKS.size if selector else 0)
+        if len(payload) != size:
+            raise FramingError(f"DIAGNOSTICS payload has {len(payload)} bytes, expected {size}")
+        if payload[0] != 2:
+            raise FramingError(f"unsupported DIAGNOSTICS format {payload[0]}")
+
+        version, reason, target, result, failure, retry, count, recovered = _DIAGNOSTICS_ENTRY.unpack_from(payload)
+        checks = None
+        if selector:
+            (flags, boots, sectors, adc, cpu, fdcan, failures, first_timeout, write_gate, pending,
+             crc, rsa, jedec, volume, file, container, staged_target, integrity, scan_retries,
+             scan_recovered, remaining) = _DIAGNOSTICS_CHECKS.unpack_from(payload, _DIAGNOSTICS_ENTRY.size)
+            regions = ("FGBL", "CONF", "APPL")
+            checks = DiagnosticChecks(
+                flags, boots, sectors, adc, cpu, fdcan, failures, first_timeout, write_gate, pending,
+                dict(zip(regions, crc)), dict(zip(regions, rsa)), tuple(jedec),
+                volume, file, container, staged_target, integrity, scan_retries, scan_recovered, remaining,
+            )
+        return ServiceDiagnostics(
+            version, reason, target, result,
+            DiagnosticEvent(*_DIAGNOSTICS_EVENT.unpack(failure)),
+            DiagnosticEvent(*_DIAGNOSTICS_EVENT.unpack(retry)),
+            count, recovered, checks,
+        )
 
     def security_info(self, *, timeout: float = 5.0) -> ServiceSecurityInfo:
         identity = self._identity or self.info(timeout=timeout)

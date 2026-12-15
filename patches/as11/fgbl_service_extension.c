@@ -4,6 +4,7 @@
  */
 
 #include "fgbl/commands.h"
+#include "fgbl/crc.h"
 #include "fgbl/fdcan.h"
 #include "fgbl/memory.h"
 #include "lz4.h"
@@ -27,12 +28,19 @@ extern volatile u32 fgbl_service_active;
 extern u8 sram_flash_writer_singleton;
 extern struct writer_wrapper sram_writer_wrapper_singleton;
 extern LZ4_stream_t sram_service_lz4_state;
-extern u8 sram_service_lz4_buffer[FGBL_SERVICE_BLOCK_MAX];
+/* Diagnostics and compressed transfers are serialized by the session. */
+extern union {
+    u8 raw[FGBL_SERVICE_BLOCK_MAX];
+    struct {
+        u32 vectors[256];
+        u8 block[2048];
+    } scan;
+} sram_service_lz4_buffer;
 extern FgblService sram_service_session;
 
 /* The updater stack ends below this workspace in both SRAM layouts. */
 _Static_assert(sizeof(LZ4_stream_t) <= 0x5000u, "LZ4 state exceeds reserved SRAM");
-_Static_assert(FGBL_SERVICE_BLOCK_MAX <= 0x1000u, "LZ4 block exceeds reserved SRAM");
+_Static_assert(sizeof(sram_service_lz4_buffer) <= 0x1000u, "Service scratch exceeds reserved SRAM");
 _Static_assert(sizeof(FgblService) <= 0x3000u, "CAN session exceeds reserved SRAM");
 
 extern void sram_updater_run_staged_upgrade_flow(void *context);
@@ -76,6 +84,7 @@ extern int sram_flash_writer_flush_partial(void *writer);
 
 #define FLASH_WAIT_LIMIT 20000000u
 #define NOR_COMMAND_READ 0x03u
+#define NOR_COMMAND_READ_ID 0x9Fu
 #define NOR_COMMAND_WRITE_ENABLE 0x06u
 #define NOR_COMMAND_READ_STATUS 0x05u
 #define NOR_COMMAND_PAGE_PROGRAM 0x02u
@@ -86,10 +95,31 @@ extern int sram_flash_writer_flush_partial(void *writer);
 #define NOR_STATUS_WRITE_PROTECT 0x80u
 #define NOR_WAIT_LIMIT 1000000u
 
+#define RCC_CR        0x58024400u
+#define RCC_CFGR      0x58024410u
+#define RCC_D1CFGR    0x58024418u
+#define RCC_PLLCKSELR 0x58024428u
+#define RCC_PLLCFGR   0x5802442Cu
+#define RCC_PLL1DIVR  0x58024430u
+#define RCC_PLL1FRACR 0x58024434u
 #define RCC_D2CCIP1R  0x58024450u
 #define RCC_APB1HRSTR 0x58024494u
+#define RCC_RSR       0x580244D0u
 #define RCC_AHB1ENR   0x580244D8u
 #define RCC_APB1HENR  0x580244ECu
+#define RCC_HSIRDY    (1u << 2)
+#define RCC_HSIDIV    (3u << 3)
+#define RCC_HSERDY    (1u << 17)
+#define RCC_PLL1RDY   (1u << 25)
+#define RCC_SWS       (7u << 3)
+#define RCC_SWS_HSI   (0u << 3)
+#define RCC_SWS_PLL1  (3u << 3)
+#define RCC_CPU_DIVIDED (1u << 11)
+#define RCC_PLLSRC    3u
+#define RCC_PLLSRC_HSE 2u
+#define RCC_PLL1FRACEN (1u << 0)
+#define RCC_DIVP1EN   (1u << 16)
+#define RCC_FRACN1    (0x1FFFu << 3)
 #define RCC_ADC12EN   (1u << 5)
 #define RCC_FDCANEN   (1u << 8)
 #define RCC_FDCANRST  (1u << 8)
@@ -106,6 +136,7 @@ extern int sram_flash_writer_flush_partial(void *writer);
 #define ADC_ADSTART (1u << 2)
 #define SUPPLY_STABLE_MS 100u
 #define SUPPLY_MIN_SAMPLE 2199u
+#define OTA_PENDING 0x78043955u
 
 /* Current STM32H7 flash options. SCAR bounds are inclusive 256-byte pages. */
 #define FLASH_OPTSR_CUR 0x5200201Cu
@@ -136,6 +167,10 @@ struct service_state {
 #endif
     u32 last_tick;
     u32 good_since;
+    u32 reset_flags;
+    u16 supply_adc;
+    u8 init_failures;
+    u8 first_timeout;
     bool supply_good;
     bool nor_initialized;
     bool nor_status_set;
@@ -162,22 +197,23 @@ static bool adc_ready(u32 flag)
     return false;
 }
 
-static bool supply_sample(void)
+static u16 supply_sample(void)
 {
-    if (!(REG32(RCC_AHB1ENR) & RCC_ADC12EN)) return false;
+    if (!(REG32(RCC_AHB1ENR) & RCC_ADC12EN)) return UINT16_MAX;
     if (!(ADC2_CR & ADC_ADEN)) {
         ADC2_ISR = ADC_ADRDY;
         ADC2_CR |= ADC_ADEN;
     }
-    if (!adc_ready(ADC_ADRDY) || (ADC2_CR & ADC_ADSTART)) return false;
+    if (!adc_ready(ADC_ADRDY) || (ADC2_CR & ADC_ADSTART)) return UINT16_MAX;
     ADC2_ISR = ADC_EOC | ADC_EOS | ADC_OVR;
     ADC2_CR |= ADC_ADSTART;
-    return adc_ready(ADC_EOC) && ADC2_DR >= SUPPLY_MIN_SAMPLE;
+    return adc_ready(ADC_EOC) ? (u16)ADC2_DR : UINT16_MAX;
 }
 
 static void sample_supply(struct service_state *state, u32 now)
 {
-    bool good = supply_sample();
+    state->supply_adc = supply_sample();
+    bool good = state->supply_adc != UINT16_MAX && state->supply_adc >= SUPPLY_MIN_SAMPLE;
     if (good && !state->supply_good) state->good_since = now;
     state->supply_good = good;
 }
@@ -240,6 +276,17 @@ static int nor_read_status(u8 *status)
     u8 command = NOR_COMMAND_READ_STATUS;
 
     return nor_receive(&command, 1u, status, 1u);
+}
+
+static void nor_identify(struct service_state *state, u8 jedec[3])
+{
+    u8 command = NOR_COMMAND_READ_ID;
+    u8 status, id[3];
+
+    nor_prepare(state);
+    if (!nor_read_status(&status) || (status & NOR_STATUS_BUSY)) return;
+    if (!nor_receive(&command, 1u, id, sizeof(id)) || !id[0] || id[0] == 0xffu) return;
+    for (unsigned i = 0; i < sizeof(id); i++) jedec[i] = id[i];
 }
 
 static int nor_write_enable(void)
@@ -450,10 +497,216 @@ static void security_info(void *context, FgblSecurityInfo *info)
     }
 }
 
+/* Report a clock profile only when the active source and dividers match. */
+static u8 cpu_clock(void)
+{
+    u32 source = REG32(RCC_CFGR) & RCC_SWS;
+    u32 cr = REG32(RCC_CR);
+    if (REG32(RCC_D1CFGR) & RCC_CPU_DIVIDED) return 0;
+    if (source == RCC_SWS_HSI && (cr & (RCC_HSIRDY | RCC_HSIDIV)) == RCC_HSIRDY)
+        return FGBL_DIAG_CPU_HSI;
+    if (source != RCC_SWS_PLL1 || (cr & (RCC_HSERDY | RCC_PLL1RDY)) != (RCC_HSERDY | RCC_PLL1RDY))
+        return 0;
+
+    u32 select = REG32(RCC_PLLCKSELR);
+    u32 config = REG32(RCC_PLLCFGR);
+    if ((select & RCC_PLLSRC) != RCC_PLLSRC_HSE || !(config & RCC_DIVP1EN)) return 0;
+    if ((config & RCC_PLL1FRACEN) && (REG32(RCC_PLL1FRACR) & RCC_FRACN1)) return 0;
+
+    /* Air11 HSE is 16 MHz. Compare 16 * N / (M * P) without rounding. */
+    u32 dividers = REG32(RCC_PLL1DIVR);
+    u32 m = (select >> 4) & 0x3fu;
+    u32 n = (dividers & 0x1ffu) + 1u;
+    u32 p = ((dividers >> 9) & 0x7fu) + 1u;
+    return 16u * n == 200u * m * p ? FGBL_DIAG_CPU_PLL1P : 0;
+}
+
+/* Both updaters keep their interrupt table at the start of AXI SRAM.
+ * Preserve all IRQs, including SysTick, during the scan. */
+#define SCB_VTOR  REG32(0xe000ed08u)
+#define SCB_CFSR  REG32(0xe000ed28u)
+#define SCB_HFSR  REG32(0xe000ed2cu)
+#define CFSR_PRECISERR (1u << 9)
+#define CFSR_BFARVALID (1u << 15)
+#define HFSR_FORCED (1u << 30)
+#define FLASH_CR1 0x5200200Cu
+#define FLASH_SR1 0x52002010u
+#define FLASH_CCR1 0x52002014u
+#define FLASH_PRAR_CUR1 0x52002028u
+#define FLASH_BANK_STRIDE 0x100u
+#define FLASH_OPTSR_SWAP_BANK (1u << 31)
+#define FLASH_SR_BUSY_MASK 7u /* BSY, WBNE, QW */
+#define FLASH_DBECCERR (1u << 26)
+
+extern const u8 diagnostic_load[], diagnostic_read_failed[];
+
+/* R0 must still point at the failing word when the CPU stacks it.
+ * BFAR can be stale on a double-bit ECC error (ES0392, 2.2.6). */
+__attribute__((naked, noinline))
+static int diagnostic_copy(u32 address, u8 *out, u32 length)
+{
+    __asm__ volatile (
+        ".global diagnostic_load\n"
+        "diagnostic_load:\n"
+        "ldr r3, [r0]\n"
+        "adds r0, #4\n"
+        "str r3, [r1], #4\n"
+        "subs r2, #4\n"
+        "bne diagnostic_load\n"
+        "movs r0, #1\n"
+        "bx lr\n"
+        ".global diagnostic_read_failed\n"
+        "diagnostic_read_failed:\n"
+        "movs r0, #0\n"
+        "bx lr\n"
+    );
+}
+
+/* Resume only a precise ECC fault at the single guarded load. Forward
+ * every other exception to the updater's original handler. */
+__attribute__((used, noinline))
+static u32 diagnostic_fault(u32 *frame, u32 exception)
+{
+    u32 address = frame[0];
+    u32 flags = SCB_CFSR;
+    u32 bank = address < FGBL_FLASH_BASE + FGBL_FLASH_BANK_SIZE ? 0u : FLASH_BANK_STRIDE;
+    if (frame[6] != (u32)diagnostic_load || SCB_HFSR != (exception == 3u ? HFSR_FORCED : 0u) ||
+        address - FGBL_FLASH_BASE >= 2u * FGBL_FLASH_BANK_SIZE ||
+        (flags & ~CFSR_BFARVALID) != CFSR_PRECISERR ||
+        !(REG32(FLASH_SR1 + bank) & FLASH_DBECCERR))
+        return REG32(FGBL_SRAM_BASE + 4u * exception);
+
+    REG32(FLASH_CCR1 + bank) = FLASH_DBECCERR;
+    SCB_CFSR = flags;
+    if (exception == 3u) SCB_HFSR = HFSR_FORCED;
+    frame[6] = (u32)diagnostic_read_failed;
+    barrier();
+    return 0;
+}
+
+__attribute__((naked))
+static void diagnostic_exception(void)
+{
+    __asm__ volatile (
+        "tst lr, #4\n"
+        "ite eq\n"
+        "mrseq r0, msp\n"
+        "mrsne r0, psp\n"
+        "mrs r1, ipsr\n"
+        "push {r4, lr}\n"
+        "bl diagnostic_fault\n"
+        "pop {r4, lr}\n"
+        "cbz r0, 1f\n"
+        "bx r0\n"
+        "1: bx lr\n"
+    );
+}
+
+static bool overlaps_pages(u32 bounds, u32 first, u32 last)
+{
+    u32 low = bounds & FLASH_SCAR_PAGE_MASK;
+    u32 high = (bounds >> 16) & FLASH_SCAR_PAGE_MASK;
+    return low == high || (low < high && low <= last && high >= first);
+}
+
+static bool region_readable(u32 start, u32 end, u32 options)
+{
+    for (u32 i = 0; i < 2; i++) {
+        u32 base = FGBL_FLASH_BASE + i * FGBL_FLASH_BANK_SIZE;
+        u32 limit = base + FGBL_FLASH_BANK_SIZE;
+        if (start >= limit || end <= base) continue;
+        u32 bank = i * FLASH_BANK_STRIDE;
+        u32 first = start > base ? (start - base) / 256u : 0;
+        u32 last = ((end < limit ? end : limit) - base - 1u) / 256u;
+        if (REG32(FLASH_SR1 + bank) & (FLASH_SR_BUSY_MASK | FLASH_DBECCERR)) return false;
+        if (REG32(FLASH_CR1 + bank) & FLASH_DBECCERR) return false;
+        if (overlaps_pages(REG32(FLASH_PRAR_CUR1 + bank), first, last)) return false;
+        if ((options & FLASH_OPTSR_SECURITY) &&
+            overlaps_pages(REG32(FLASH_SCAR_CUR1 + bank), first, last)) return false;
+    }
+    return true;
+}
+
+static u8 region_crc(struct service_state *state, u32 start, u32 end, u32 options)
+{
+    if (!region_readable(start, end, options)) return FGBL_DIAG_UNCHECKED;
+    u16 crc = 0xffffu;
+    u8 *block = sram_service_lz4_buffer.scan.block;
+    const u32 chunk = sizeof(sram_service_lz4_buffer.scan.block);
+    for (u32 address = start; address < end; address += chunk) {
+        service_housekeeping(state);
+        if (!diagnostic_copy(address, block, chunk)) return FGBL_DIAG_READ_ERROR;
+        crc = fgbl_crc16_update(crc, block, chunk);
+    }
+    /* The big-endian footer gives a zero remainder over the whole region. */
+    return crc ? FGBL_DIAG_INVALID : FGBL_DIAG_OK;
+}
+
+static void select_vectors(u32 address)
+{
+    barrier();
+    SCB_VTOR = address;
+    __asm__ volatile ("dsb\nisb" ::: "memory");
+}
+
+static void installed_crc(struct service_state *state, FgblDiagnostics *report)
+{
+#ifdef FGBL_VER_2_1_0
+    report->crc[0] = FGBL_DIAG_NA; /* The signature occupies the end of FGBL. */
+#endif
+    u32 options = REG32(FLASH_OPTSR_CUR);
+    if (options & (FLASH_OPTSR_OPT_BUSY | FLASH_OPTSR_SWAP_BANK)) return;
+    if (SCB_VTOR != FGBL_SRAM_BASE || SCB_CFSR || SCB_HFSR) return;
+
+    u32 *vectors = sram_service_lz4_buffer.scan.vectors;
+    const u32 count = sizeof(sram_service_lz4_buffer.scan.vectors) / sizeof(*vectors);
+    for (u32 i = 0; i < count; i++) vectors[i] = REG32(FGBL_SRAM_BASE + 4u * i);
+    vectors[3] = vectors[5] = (u32)diagnostic_exception;
+    select_vectors((u32)vectors);
+    u32 conf = FGBL_FLASH_BASE + FGBL_FLASH_SECTOR_SIZE;
+    u32 appl = conf + FGBL_FLASH_SECTOR_SIZE;
+    u32 end = FGBL_FLASH_BASE + 2u * FGBL_FLASH_BANK_SIZE;
+#ifndef FGBL_VER_2_1_0
+    report->crc[0] = region_crc(state, FGBL_FLASH_BASE, conf, options);
+#endif
+    report->crc[1] = region_crc(state, conf, appl, options);
+    report->crc[2] = region_crc(state, appl, end, options);
+    select_vectors(FGBL_SRAM_BASE);
+}
+
+static bool diagnostics(void *context, u8 mode, FgblDiagnostics *report)
+{
+    struct service_state *state = context;
+    report->reason = FGBL_DIAG_MANUAL;
+    if (mode == FGBL_DIAG_QUICK) return true;
+    if (mode == FGBL_DIAG_CONTINUE) return false;
+
+    installed_crc(state, report);
+    nor_identify(state, report->jedec);
+    report->reset_flags = state->reset_flags;
+    report->cpu = cpu_clock();
+    report->fdcan = FGBL_DIAG_FDCAN_HSE;
+    report->init_failures = state->init_failures;
+    report->first_timeout = state->first_timeout;
+    report->supply_adc = state->supply_adc;
+    if (state->supply_adc == UINT16_MAX) report->write_gate = FGBL_DIAG_WRITE_ADC;
+    else if (!state->supply_good) report->write_gate = FGBL_DIAG_WRITE_LOW;
+    else if (state->last_tick - state->good_since < SUPPLY_STABLE_MS)
+        report->write_gate = FGBL_DIAG_WRITE_WAIT;
+    else report->write_gate = FGBL_DIAG_WRITE_READY;
+
+    u32 request;
+    if (fgbl_memory_read(FGBL_TARGET_RTCB, 5u * sizeof(u32), (u8 *)&request, sizeof(request)))
+        report->pending = request == OTA_PENDING ? FGBL_DIAG_PENDING_YES : FGBL_DIAG_PENDING_NO;
+    return true;
+}
+
 static int send_frame(void *context, const u8 *frame, u8 length)
 {
     struct service_state *state = context;
-    return fgbl_fdcan_send(&state->io, frame, length);
+    int result = fgbl_fdcan_send(&state->io, frame, length);
+    if (result == FGBL_FDCAN_WAIT_TX && !state->first_timeout) state->first_timeout = (u8)-result;
+    return result;
 }
 
 static void after_send(void *context, u8 command)
@@ -490,6 +743,7 @@ static void service_loop(void)
             .after_send = after_send,
             .context = &state,
         },
+        .reset_flags = REG32(RCC_RSR),
         /* Native startup has already checked 100 ms of good supply. */
         .supply_good = true,
     };
@@ -504,9 +758,10 @@ static void service_loop(void)
     FgblServiceCommands commands = {
         .storage = &storage,
         .build_id = build_id,
-        .raw_block = sram_service_lz4_buffer,
+        .raw_block = sram_service_lz4_buffer.raw,
         .compression_state = &sram_service_lz4_state,
         .security_info = security_info,
+        .diagnostics = diagnostics,
         .context = &state,
     };
 
@@ -519,6 +774,8 @@ static void service_loop(void)
         init_can();
         int result = fgbl_fdcan_init(&state.io, false);
         if (result == 0) break;
+        if (state.init_failures != UINT8_MAX) ++state.init_failures;
+        if (!state.first_timeout) state.first_timeout = (u8)-result;
         fgbl_service_active = SERVICE_ERROR | (u32)-result;
         service_housekeeping(&state);
     }

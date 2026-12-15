@@ -26,6 +26,7 @@ storage through the [fgbl-service extension](../guide/as11/features.md#fgbl-serv
 - [fgbl-service](#fgbl-service)
   - [enter](#enter)
   - [info / reset](#info--reset)
+  - [diagnostics](#diagnostics)
   - [service flash](#service-flash)
   - [Read storage](#read-storage)
   - [Write storage](#write-storage)
@@ -355,7 +356,8 @@ with `--patch-fgbl-service`. See the
 | Command | Operation |
 |---------|-----------|
 | `enter` | Enter service mode, or report an already-running service |
-| `info` | Report service identity |
+| `info` | Report service identity and entry reason |
+| `diagnostics` | Show entry details and run read-only checks |
 | `security-info` | Report current protection, signature requirements and public key digests |
 | `reset` | Leave service mode and reset |
 | `flash` | Program selected firmware regions and reset |
@@ -373,15 +375,16 @@ service enter [--timeout SECONDS]
 ```
 
 Report an already-running service without resetting it, or send
-`ResetDevice(Fast)` and request service mode during reboot.
+`ResetDevice(Fast)` and request service mode during reboot. Once connected,
+`enter` displays the same entry details as [`info`](#info--reset).
 
 | Option | Meaning | Default |
 |--------|---------|---------|
 | `--timeout SECONDS` | Entry window | `30` |
 
 Direct CAN sends a continuous 1 Mbit/s entry burst with `INFO` probes every
-100 ms and returns as soon as the service responds. AirCANnect runs this
-sequence at the bridge; its response handling is specified in the
+100 ms until the service responds. AirCANnect runs this sequence at the
+bridge and handles the response as described in the
 [TCP service protocol](../as11/bootloader_service_protocol.md#aircannect-tcp-transport).
 
 For manual entry, hold Start/Stop or send the CAN entry burst during reset
@@ -400,8 +403,11 @@ service security-info [--timeout SECONDS]
 service reset [--timeout SECONDS]
 ```
 
-`info` reports the service version and bootloader build ID without accessing
-storage. Release Start/Stop before `reset` to request a normal boot.
+`info` reports the service version and bootloader build ID. With service
+0.17.0 or later it also reads the entry reason, failure and retry details
+recorded when the session started.
+
+Release Start/Stop before `reset` to request a normal boot.
 
 `security-info` reads the current hardware flags and the running
 bootloader's policy. With service 0.16.0 or later it shows separate
@@ -417,6 +423,33 @@ fields. A missing value is reported as unknown.
 as11_flash.py -d tcp:aircannect service info
 as11_flash.py -d can:/dev/ttyACM0 service reset
 ```
+
+### diagnostics
+
+```text
+service diagnostics [--full] [--json] [--timeout SECONDS]
+```
+
+Run read-only checks in an active service session (service 0.17.0 or
+later). The report shows the original entry reason and any retry, then
+current hardware status and pending OTA requests.
+
+Both bootloaders report the CPU clock and SPI NOR JEDEC ID and check
+the CRC16 of installed CONF and APPL. The Airbreak extension also checks
+the FGBL CRC16 on stock 1.1. Stock 2.1 has no FGBL CRC16 footer, so that
+field reads `N/A`. A skipped check reads `Not checked`.
+
+OpenFGBL also checks its own CRC16 and required region signatures.
+The default scan identifies the format and target of a staged update.
+A staged file can be present without a pending update.
+
+Use `--full` on OpenFGBL to read the entire staged file. For `0005` this
+checks the container CRC32. For `0006` it verifies the RSA-PSS signature
+only when the bootloader requires it.
+
+Use `--json` to print the report with numeric
+[diagnostic codes](https://github.com/m-kozlowski/fgbl-service-core/blob/master/docs/protocol.md#diagnostics-0x0a).
+The timeout covers the whole scan, including any follow-up requests.
 
 ### service flash
 
@@ -536,7 +569,7 @@ service support it. AXI SRAM transfers use uncompressed blocks.
 
 | Option | Meaning | Default |
 |--------|---------|---------|
-| `--timeout SECONDS` | Service response timeout; entry window for `enter` | `5`; `30` for `enter` |
+| `--timeout SECONDS` | Response timeout, entry window for `enter` or scan timeout for `diagnostics` | `5` (`30` for `enter` and `diagnostics`) |
 | `--block-size FRAMES` | Direct CAN receive block size, `0..255`; `0` disables intermediate Flow Control | `255` |
 
 Direct CAN advertises zero separation time. AirCANnect selects its own receive
