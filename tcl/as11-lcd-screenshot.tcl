@@ -1,9 +1,7 @@
 # Air11 LCD GRAM capture through the STM32H753 8-bit FMC interface.
 # Usage: source tcl/as11-lcd-screenshot.tcl; as11_lcd::capture lcd.ppm
 
-if {[llength [info commands binary]] == 0} {
-    source [file join [file dirname [info script]] binary.tcl]
-}
+source [file join [file dirname [info script]] binary.tcl]
 
 namespace eval as11_lcd {
     variable cmd 0x60000000

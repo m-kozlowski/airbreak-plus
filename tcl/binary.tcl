@@ -4,6 +4,10 @@
 #
 # See LICENCE in this directory for licensing.
 
+if {[llength [info commands binary]]} {
+  return
+}
+
 package require pack
 package require regexp
 
@@ -231,7 +235,8 @@ proc binary::nextarg {&arglist} {
   set arglist [lassign $arglist arg]
   return $arg
 }
-set binary::scalarinfo {
+# Keep both tables global when a loader procedure sources this file.
+set ::binary::scalarinfo {
   c {int be 8}
   s {int le 16}
   t {int host 16}
@@ -253,14 +258,14 @@ set binary::scalarinfo {
   Q {float fbe 64}
   d {float fhost 64}
 }
-set binary::convtype {
+set ::binary::convtype {
   be intbe
   le intle
   fbe floatbe
   fle floatle
 }
 if {$::tcl_platform(byteOrder) eq "bigEndian"} {
-  array set binary::convtype {host intbe fhost floatbe}
+  array set ::binary::convtype {host intbe fhost floatbe}
 } else {
-  array set binary::convtype {host intle fhost floatle}
+  array set ::binary::convtype {host intle fhost floatle}
 }

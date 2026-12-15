@@ -15,6 +15,8 @@
 #   > source tcl/as11-nor-flash.tcl
 #   > as11_nor_dump as11-nor.bin
 
+source [file join [file dirname [info script]] binary.tcl]
+
 namespace eval as11_nor {
 
 variable AS11_NOR_GPIOF_BASE   0x58021400

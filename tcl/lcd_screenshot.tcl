@@ -4,12 +4,7 @@
 #   source tcl/lcd_screenshot.tcl
 #   lcd_screenshot tmp/lcd.ppm
 
-if {[llength [info commands binary]] == 0} {
-	if {[catch {find tcl/binary.tcl} binary_tcl]} {
-		error "lcd_screenshot: tcl/binary.tcl not found"
-	}
-	source $binary_tcl
-}
+source [file join [file dirname [info script]] binary.tcl]
 
 set LCDSHOT_CMD       0x64000000
 set LCDSHOT_DATA      0x64000002
