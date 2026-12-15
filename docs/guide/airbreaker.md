@@ -170,9 +170,10 @@ bottom. You can drag the divider between them.
 - **Firmware**: the image to flash or verify. **Region**: what Flash writes
   from it; see [Regions](#regions). **Backup (dump)**: where Dump backup
   writes the firmware read from the device.
-- **More** holds dumps outside the standard steps: the Air10 EEPROM over UART
-  or AirBridge, and the Air11 NOR over the patched bootloader. The window asks
-  where to write the file.
+- **More** backs up the separate memory chip that holds device data. On
+  Air10, use UART or AirBridge for the EEPROM. On Air11, use the
+  [fgbl-service extension](as11/features.md#fgbl-service) to
+  [back up the NOR chip](as11/service_dump.md#optional-back-up-the-nor-chip-and-ota-key).
 - Hover a button for the command it runs over the selected connection.
 
 The log at the bottom shows the output. Green lines are successful steps,
@@ -193,12 +194,16 @@ the log says `Done` or `Failed` and may add a hint.
 The Port list shows the serial ports found on the system; the Device list
 shows the stored pairings.
 
-CAN and AirCANnect have a **Protocol**: `native (JSON-RPC)` talks to the
-running application, `patched bootloader` to the bootloader service of
-`--patch-fgbl-service`, which the tool enters with a reset. BLE uses the native
-protocol. Over BLE, `authenticated` apply needs the device's OTA key: the key
-file, the key stored for the paired device or `AS11_OTA_KEY`. `plain` apply
-needs firmware with `--patch-rpc-permissions`; see
+For Air11 over CAN or AirCANnect, **Protocol** selects how the window
+communicates with the device.
+
+- **native (JSON-RPC)** talks to the running application.
+- **patched bootloader** requires fgbl-service. The tool resets the
+  device to enter service mode.
+
+BLE uses the native protocol. Over BLE, `authenticated` apply needs the
+device's OTA key from the key file, the paired device entry or
+`AS11_OTA_KEY`. For `plain` apply requirements, see
 [Air11 flashing](as11/flashing.md#ble).
 
 SWD runs `run-ocd.sh` once per button with the platform's OpenOCD
@@ -220,20 +225,23 @@ backup, until Flash or Reset restarts the device.
 
 ### Regions
 
-The first region in each list is the default:
+**Region** selects which parts of the firmware to install. On Air11,
+SWD skips the bootloader during a `full image` write if it is protected
+or missing from the file. Other connections keep the installed bootloader
+by default.
 
-| Connection | Regions |
-|------------|---------|
-| SWD | `full image` (`flash_new`); bootloader: `flash_blx` on Air10, `flash_fgbl` on Air11 |
-| UART, AirBridge | `CMX`, `CCX`, `CDX`, `BLX`, `all` (BLX and CMX), passed as `--block` |
-| CAN, AirCANnect, BLE | `APCX`, `CONF`, `APPL`, `FGBL`, `FGCB`, passed as `--block` |
+| What to install | SWD | Air10 (UART, AirBridge) | Air11 (CAN, AirCANnect, BLE) |
+|-----------------|-----|-------------------------|------------------------------|
+| Application and model definition | -- | `CMX` (default) | `APCX` (default) |
+| Model definition only | -- | `CCX` | `CONF` |
+| Application only | -- | `CDX` | `APPL` |
+| Bootloader only | `BLX` (Air10) or `FGBL` (Air11) | `BLX` | `FGBL` |
+| Complete firmware including the bootloader | `full image` (default) | `all` | `FGCB` |
 
-Regions with the bootloader (`BLX`, `all`, `FGBL`, `FGCB`) add
-`--include-bootloader`. The default regions leave the bootloader unchanged, so
-bootloader patches such as `--patch-blx-dump` and `--patch-fgbl-service` reach
-the device only over SWD or with a region that includes the bootloader. Over
-UART, CAN and BLE, an interrupted bootloader write leaves a device that only
-SWD can recover.
+The model definition lists the features and settings your device offers.
+To install a bootloader patch, choose the bootloader or the complete
+firmware. If a bootloader write is interrupted and the device can no
+longer start, recovery requires SWD.
 
 ## Building a firmware image
 
@@ -257,8 +265,12 @@ make AS11_FIRMWARE=as11.bin AIR11_PATCH_ARGS='--preset NAME' build/as11-patched.
 
 ## Flashing
 
-> **Dump first.** The dump of the stock firmware is the only way to restore the
-> device. Do it once, on stock firmware, and keep the file safe.
+> **Dump first.** Make a backup once, while the device is still running
+> stock firmware. Keep the file safe so you can restore the original firmware.
+
+For a first Air11 installation, [check the bootloader](as11/flashing.md#check-the-installed-bootloader)
+and use only a method listed for your device. With BLE or native CAN,
+**Check device** shows `BootloaderIdentifier` in the log.
 
 1. Connect the device:
    - SWD: open the device and connect the programmer as in
@@ -271,21 +283,23 @@ make AS11_FIRMWARE=as11.bin AIR11_PATCH_ARGS='--preset NAME' build/as11-patched.
    Power the device and select the matching platform and connection in the
    window.
 2. Fill in the connection's fields.
-3. Press **Check device**. The log reports the connection and the device.
-4. Press **Dump backup** once, on stock firmware. The window asks before it
-   overwrites an existing backup. Over UART, AirBridge and the patched
-   bootloader, the device needs the dump bootloader first; see
-   [serial firmware dump](serial_dump.md) and
-   [CAN firmware dump](as11/service_dump.md).
-5. Set **Firmware** to the patched image, choose the **Region** and press
-   **Flash**. The window asks you to confirm and warns when no backup exists.
+3. Press **Check device** to confirm the connection.
+4. Save a backup with **Dump backup** before flashing. The native protocol
+   cannot read flash. To dump over CAN, Air11 needs
+   [fgbl-service](as11/service_dump.md). UART and AirBridge require
+   the [serial dump bootloader](serial_dump.md). The window asks before
+   overwriting an existing backup. For an Air11 SWD backup, check the log.
+   `WARNING: FGBL is protected` means the backup omits the bootloader.
+   AirBreaker keeps the filename you selected, even if it is `as11.bin`.
+5. Set **Firmware** to the patched image, choose [what to install](#regions)
+   under **Region** and press **Flash**. The window asks you to confirm
+   and warns when no backup exists.
    Keep the device and the connection up until the log says `Done`.
 6. Over SWD, optionally press **Verify** to compare the device with the file.
    Press **Reset** to restart the device.
 
-Over SWD, `full image` needs a full image of the selected platform: 1 MB for
-Air10, 2 MB for Air11. Verify compares the file, which may be shorter, with the
-start of the flash. Closing the window while flashing asks for confirmation,
+Over SWD, Air11 **Verify** skips the bootloader under the same conditions
+as **Flash**. Closing the window while flashing asks for confirmation,
 because stopping a flash can leave the device without working firmware.
 
 On Windows and in WSL, OpenOCD runs in WSL. It needs `openocd` and `usbutils`
@@ -295,7 +309,8 @@ the [WSL setup](wsl_setup.md#forward-an-swd-programmer-into-wsl2-optional).
 
 The UART, CAN and BLE tools run with the Python that runs the window, so on
 Windows they open COM ports and Bluetooth directly. That Python needs pyserial
-for UART, AirBridge and serial CAN adapters, and bleak for BLE.
+for UART, AirBridge and serial CAN adapters, and `bleak` and `cryptography`
+for BLE.
 
 For EEPROM restore, OTA containers and other operations, use the command-line
 tools; see [Air10 flashing](flashing.md) and [Air11 flashing](as11/flashing.md).
@@ -307,11 +322,11 @@ tools; see [Air10 flashing](flashing.md) and [Air11 flashing](as11/flashing.md).
 | Python 3 was not found (Windows) | Install Python from python.org with tcl/tk selected, or set up WSL |
 | `No module named 'tkinter'` | Install tkinter: `sudo apt install python3-tk` |
 | `WSL is missing: ...` | Let the window open the install console, or run the `sudo apt-get install` command it shows |
-| `flash_new: expected a ... full image` | Check the selected platform and use a full image: 1 MB for Air10, 2 MB for Air11 |
+| `flash_new: expected a ... full image` | Check the selected platform and file size. Air10 takes a 1 MiB image. Air11 takes a 2 MiB image or a 1920 KiB backup without the bootloader. |
 | `openocd: command not found` | Install OpenOCD (in WSL: `sudo apt install openocd usbutils`) |
 | `Error: open failed` | OpenOCD found no programmer: check the cable and driver, or in WSL that usbipd shares it |
 | `No module named 'serial'`, `pyserial is required` | Install pyserial in the Python that runs the window: `pip install pyserial`, or the `python3-serial` package |
-| `bleak not installed` | Install bleak in the Python that runs the window: `pip install bleak`. BLE does not work in WSL |
+| `bleak not installed` | Run `python -m pip install bleak cryptography` with the Python that runs the window. On Windows, use Windows Python for Bluetooth. |
 | `no MAC/UUID/alias matched` | Pair the device first: `python/as11_config.py devices pair ADDRESS` |
 | `WSL cannot reach <file>` | Move the file into the repository folder |
 | A patch shows `[SKIP]` | It does not apply to this firmware version, or a required option is off. Read the log line |

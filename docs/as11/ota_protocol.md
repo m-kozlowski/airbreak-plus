@@ -18,6 +18,7 @@ formats.
 - [0005 targets](#0005-targets)
 - [0005 compatibility fingerprints](#0005-compatibility-fingerprints)
 - [Format 0006](#format-0006)
+  - [PacificFG signed container](#pacificfg-signed-container)
 - [Format selection](#format-selection)
 - [Error codes](#error-codes)
 
@@ -114,8 +115,8 @@ Device dumps so far indicate the OTA key can vary per device.
 
 ## Retrieving the local OTA key
 
-With the [bootloader service](../guide/as11/service_dump.md) installed, save
-the key directly to a file over CAN:
+With the [fgbl-service extension](../guide/as11/features.md#fgbl-service)
+installed, you can save the key directly to a file over CAN.
 
 ```sh
 python3 python/as11_flash.py -d can:/dev/ttyACM0 service ota-key ota-key.hex --enter
@@ -188,7 +189,9 @@ Known component strings:
 
 ## Format 0005
 
-`0005` is the flexible partial/full firmware update format.
+`0005` carries a target, a segment table and two CRC32 checksums.
+The [installed bootloader](#format-selection) determines which targets
+it accepts.
 
 Layout:
 
@@ -227,7 +230,7 @@ containers should use at least one segment.
 
 ## 0005 targets
 
-Known target codes:
+Both `PacificFG` formats use the same target codes and flash ranges.
 
 | Code | Flash range | Size | Meaning |
 |------|-------------|------|---------|
@@ -237,7 +240,8 @@ Known target codes:
 | `APCX` | `0x08020000..0x08200000` | `0x1e0000` | `CONF` plus `APPL` |
 | `FGCB` | `0x08000000..0x08200000` | `0x200000` | complete internal flash |
 
-Primitive hardware regions carry CRC16-CCITT at the end of the region:
+Region CRC16-CCITT values are separate from the container CRC32 checksums.
+The offsets below are relative to the start of the full flash image.
 
 | Region | CRC coverage |
 |--------|--------------|
@@ -245,8 +249,11 @@ Primitive hardware regions carry CRC16-CCITT at the end of the region:
 | `CONF` | bytes `0x20000..0x3fffd`, stored big-endian at `0x3fffe` |
 | `APPL` | bytes `0x40000..0x1ffffd`, stored big-endian at `0x1ffffe` |
 
-When building partial containers, update the target region CRC16 before
-wrapping it in the OTA container.
+The `FGBL` row applies to stock FGBL 1.1.0 and OpenFGBL. Stock FGBL 2.1.0
+ends with a 512-byte RSA signature and has no CRC16 field.
+
+The stock 1.1.0 updater checks the installed CONF and APPL CRC16 values
+after programming, including for a bootloader update.
 
 ## 0005 compatibility fingerprints
 
@@ -292,41 +299,65 @@ Known values:
 
 ## Format 0006
 
-`0006` carries a component payload directly after the primary header.
+The application reads the component name from the
+[primary header](#common-primary-header) and treats the bytes from
+`0x58` onward as component data. The component's updater interprets those
+bytes. A successful `CheckUpgradeFile` confirms the upload hash even if the
+updater rejects the format after reset.
 
-Layout:
+| Component | Application target code | Handling |
+|-----------|------------------------:|----------|
+| `PacificFG` | 5 | Staged for the installed bootloader to process after reset |
+| `AlarmModule` | 7 | Forwarded to the external alarm module when its platform gate is enabled |
+| `PacificBT` | none | Rejected for `0006` |
 
-| Offset | Size | Meaning |
-|--------|------|---------|
-| `0x000` | `0x58` | primary header |
-| `0x058` | rest | payload |
+For `AlarmModule`, Air11 forwards the staged file using the module's
+`InitiateUpgrade`, `UpgradeDataBlock`, `CheckUpgradeFile` and
+`ApplyUpgrade` methods.
 
-There is no secondary descriptor and no segment table.
+### PacificFG signed container
 
-Component handling:
+Stock FGBL 2.1.0 reads a `0x248`-byte secondary header containing the
+signature and descriptor. Offsets start at the `OTA!` magic.
 
-| Component | Target code | Result |
-|-----------|------------:|--------|
-| `PacificFG` | 5 | accepted for staging, but rejected by the local SRAM updater |
-| `AlarmModule` | 7 | forwarded to the external alarm module when its platform gate is enabled |
-| `PacificBT` | none | rejected for `0006` |
+| Offset | Size | Field |
+|--------|------|-------|
+| `0x000` | `0x58` | Primary header with component `PacificFG` |
+| `0x058` | `0x200` | RSA-PSS signature |
+| `0x258` | `0x48` | Signed descriptor |
+| `0x2a0` | remaining bytes | Segment table and data in file order |
 
-The application can stage a `0006/PacificFG` container and successfully
-validate its supplied SHA-256. The local SRAM updater accepts only
-`0005/PacificFG` with a complete descriptor and segment table, and rejects the
-`0006` file before erasing or programming internal flash.
+The descriptor starts with a 32-bit marker (`1`) and a four-byte ASCII
+[target code](#0005-targets). Its final two 32-bit words give the combined
+length of the segment table and data, then the segment count. The table
+uses the same length and address pairs as [format 0005](#format-0005).
 
-For `AlarmModule`, Air11 forwards the staged file through the module upgrade
-RPC sequence: `InitiateUpgrade`, `UpgradeDataBlock`, `CheckUpgradeFile`, and
-`ApplyUpgrade`.
+Before erasing flash, the updater verifies RSA-PSS/SHA-256 with its
+embedded public key. The signed range starts at `0x258` and includes the
+entire descriptor, segment table and data through the end of the container.
 
 ## Format selection
 
-Use `0005` for real partial or full firmware flashing. It carries explicit
-target information and the segment table consumed by the lower apply path.
+For `PacificFG`, the running bootloader determines which targets pass
+container validation. Flash protection can still prevent a write.
 
-Format `0006` is not an Air11 internal-flash format. It is not supported by
-`as11_flash.py`.
+| Installed bootloader | `0005` targets | `0006` targets |
+|----------------------|----------------|----------------|
+| Stock FGBL 1.1.0 | All five | None. The updater rejects the format before erase. |
+| Stock FGBL 2.1.0 | `CONF`, `APPL`, `APCX` | All five with a valid container signature |
+| OpenFGBL | All five subject to build policy | All five subject to build policy |
+
+Stock FGBL 2.1.0 verifies both `0005` CRC32 checksums or the `0006`
+container signature before erase. After programming either format it
+checks the signatures of the installed APPL and CONF, including regions
+outside the update target.
+
+[OpenFGBL policy](patch_airbreak_info.md#openfgbl-version-and-policy)
+controls the `0006` container signature requirement, the CONF and APPL
+signature requirement and whether each format permits `FGBL` and `FGCB`.
+
+[`as11_flash.py`](../tools/as11_flash.md) builds and parses only `0005`
+containers.
 
 ## Error codes
 

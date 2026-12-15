@@ -96,7 +96,7 @@ Windows users can prepare the common build environment with the
 | Document | Content |
 |----------|---------|
 | [as11_config](docs/tools/as11_config.md) | Configuration, RPC, streams, events, spools, and BLE pairing |
-| [as11_flash](docs/tools/as11_flash.md) | CAN/BLE firmware flashing and bootloader service storage access |
+| [as11_flash](docs/tools/as11_flash.md) | Firmware updates over CAN or BLE and storage access over CAN with the [fgbl-service extension](docs/guide/as11/features.md#fgbl-service) |
 | [CONF block format](docs/as11/conf_block_format.md) | Descriptor and schema structures |
 | [Variable reference](docs/as11/var_reference.tsv) | Cross-version variable names and metadata |
 | [as11_descriptors](docs/tools/as11_descriptors.md) | Offline firmware and CONF inspection |

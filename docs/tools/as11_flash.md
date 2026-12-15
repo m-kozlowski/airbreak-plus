@@ -2,7 +2,8 @@
 
 ## Name
 
-`as11_flash.py` - build and transfer Air11 firmware; access bootloader service storage.
+`as11_flash.py` - build and transfer Air11 firmware and access device
+storage through the [fgbl-service extension](../guide/as11/features.md#fgbl-service).
 
 ## Contents
 
@@ -22,7 +23,7 @@
 - [Firmware inputs](#firmware-inputs)
 - [Apply modes](#apply-modes)
   - [Apply over BLE](#apply-over-ble)
-- [Bootloader service](#bootloader-service)
+- [fgbl-service](#fgbl-service)
   - [enter](#enter)
   - [info / reset](#info--reset)
   - [service flash](#service-flash)
@@ -56,8 +57,8 @@ Builds, inspects and extracts OTA containers, checks firmware CRCs, uploads imag
 verifies staging, and applies upgrades. Selects and combines firmware regions
 from complete images or separate blocks.
 
-Programs firmware and reads or writes internal flash, external NOR, and backup
-SRAM through the bootloader service extension.
+With fgbl-service, the tool can program firmware and read or write
+internal flash, external NOR, SRAM and RTC backup registers.
 
 ## Arguments
 
@@ -343,11 +344,13 @@ CAN exposes plain `ApplyUpgrade` natively, without a key or permission patch.
 Encrypted-BLE selectors are listed in
 [RPC permissions](../as11/rpc_protocol.md#rpc-permission-selectors).
 
-## Bootloader service
+## fgbl-service
 
-The `service` command accesses bootloader storage over CAN or an AirCANnect
-TCP bridge. OpenFGBL provides the service directly. Stock FGBL requires
-`patch-fgbl-service`; see the [installation and entry guide](../guide/as11/service_dump.md).
+The `service` command communicates with fgbl-service over CAN or an
+AirCANnect TCP bridge. [OpenFGBL](https://github.com/m-kozlowski/openFGBL)
+includes fgbl-service. On a stock Air11 bootloader, Airbreak adds it
+with `--patch-fgbl-service`. See the
+[installation and entry guide](../guide/as11/service_dump.md).
 
 | Command | Operation |
 |---------|-----------|
@@ -592,6 +595,6 @@ as11_nor_tool.py nor.bin info
 ## See Also
 
 [OTA protocol](../as11/ota_protocol.md),
-[bootloader service protocol](../as11/bootloader_service_protocol.md),
+[fgbl-service protocol](../as11/bootloader_service_protocol.md),
 [as11_config](as11_config.md), [as11_nor_tool](as11_nor_tool.md),
 [Air11 flashing guide](../guide/as11/flashing.md).

@@ -227,5 +227,5 @@ as11_flash.py info staged.abc
 
 ## See Also
 
-[as11_flash service commands](as11_flash.md#bootloader-service),
+[as11_flash service commands](as11_flash.md#fgbl-service),
 [OTA protocol](../as11/ota_protocol.md).

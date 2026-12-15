@@ -181,9 +181,10 @@ SRP/AES layer.
 
 ## Bootloader service mode
 
-The optional bootloader service patch uses ISO-TP and a binary packet protocol
-on `0x3c1` / `0x3c0`. It is independent of DatagramCan and application RPC.
-See the [bootloader service protocol](bootloader_service_protocol.md) for the
+The [fgbl-service extension](../guide/as11/features.md#fgbl-service)
+uses ISO-TP and a binary packet protocol on `0x3c1` / `0x3c0`.
+It is independent of DatagramCan and application RPC.
+See the [fgbl-service protocol](bootloader_service_protocol.md) for the
 packet format, commands, and storage targets.
 
 ## Debug log stream

@@ -4,66 +4,50 @@ End-to-end guide for unlocking ResMed AirSense 11 and AirCurve 11 devices.
 
 ## What You Need
 
-Two paths, depending on whether you already have an unmodified Air11 firmware
-image.
+### Check the bootloader first
+
+The bootloader starts the device and installs firmware updates.
+[Check its version over Bluetooth](flashing.md#check-the-installed-bootloader)
+before buying hardware. Follow this guide only if the table lists an
+installation method for your bootloader.
 
 ### Path A: you already have an unmodified Air11 image
 
-The device stays closed and needs no SWD hardware. Place your unmodified image
-in the repository root as `as11.bin`, keep an unchanged copy as a backup, then
-go to [step 3 (patch)](#3-patch). Flashing is over CAN (the device's wired data
-link, reached with a USB-CAN adapter without opening the case).
-
-Hardware:
-
-- a [supported USB-CAN adapter](../../as11/can_connection.md#tested-adapters)
-- a [PSU and CAN pass-through cable](../../as11/can_connection.md#connector-and-pinout)
-
-Software:
-
-- Python 3.10 or newer
-- GNU Make
-- the Arm embedded GCC toolchain
-- Python serial support when using a serial SLCAN adapter
-
-The patch source does not have to match the firmware release or product variant
-on the device. It must be a complete Air11 image; the patcher validates the
-required structures before producing the output.
+Use a complete 2 MiB firmware file from an Air11. It can come from a
+different model or firmware release. Keep an unchanged copy. After
+[preparing the tools](#1-prepare-the-tools), put the file in the
+repository root as `as11.bin` and go to [step 3 (patch)](#3-patch).
 
 ### Path B: dump the firmware from the device
 
-Use this when no unmodified image is available. The dump is also your recovery
-backup.
+You can open the case and use an SWD programmer to
+[back up the firmware](openocd.md#dump-the-firmware).
 
-The usual route connects over SWD (a wired link to the device's processor,
-using an ST-Link programmer and a TC2050 cable on the open board), which also
-stays available afterward for recovery.
+On devices that support CAN installation, the
+[CAN firmware dump](service_dump.md) uses a separate, unmodified reference
+image and replaces the device bootloader. Read the recovery warning
+before choosing this path.
 
-**Alternative: CAN service dump (no SWD).** To keep the case closed, the
-[bootloader CAN service](service_dump.md) can dump the firmware over CAN. It
-needs a separate unmodified Air11 image as a reference and it rewrites the
-device bootloader, so read its recovery warning before choosing it. With no
-reference image and no way to open the case, there is no dump path; obtain an
-image and use Path A instead.
+### Connection hardware
 
-SWD hardware:
+CAN uses the power connector, so the case stays closed.
+Use an [AirCANnect bridge](connection.md)
+or a [supported USB-CAN adapter](../../as11/can_connection.md#tested-adapters)
+with a [PSU and CAN pass-through cable](../../as11/can_connection.md#connector-and-pinout).
+Serial SLCAN adapters also require Python serial support.
+
+SWD requires the following hardware.
 
 - an SWD programmer, such as ST-Link or WeAct MiniDebugger
 - a TC2050-IDC cable and jumper wires
 - access to the TC2050 footprint on the Air11 main board
 
-SWD software:
-
-- OpenOCD
-- Python 3.10 or newer
-- GNU Make
-- the Arm embedded GCC toolchain
-
-See [Disassembly](disassembly.md) for access to the programming footprint and
-[Connection](connection.md#swd) for the exact programmer wiring. The CAN
-alternative's hardware and steps are in [CAN firmware dump](service_dump.md).
+See [Disassembly](disassembly.md) to reach the board and
+[Connection](connection.md#swd) to wire the programmer.
 
 ## 1. Prepare the Tools
+
+Both paths use the [Air11 build tools](patching.md#prerequisites).
 
 On Debian or Ubuntu:
 
@@ -75,7 +59,7 @@ cd airbreak-plus
 
 For Windows, see [WSL2 Setup](../wsl_setup.md).
 
-For the SWD dump (Path B), also install:
+For SWD, also install:
 
 ```bash
 sudo apt install openocd telnet-ssl
@@ -101,7 +85,13 @@ command from the repository root:
 ./run-ocd.sh as11 -c dump -c shutdown
 ```
 
-This creates `as11.bin`. Keep an unchanged copy as the device backup.
+Keep an unchanged copy of the file OpenOCD saved.
+
+- `as11.bin` is the complete image used in [step 3](#3-patch).
+- If OpenOCD warns that the bootloader is protected, it saves
+  `as11-apcx.bin` without the bootloader. Keep it for
+  [recovery](flashing.md#restoring-the-original-image) and build from it
+  in step 3 with `make as11 AS11_FIRMWARE=as11-apcx.bin`.
 
 To run several commands in one interactive session instead, see
 [OpenOCD and Firmware Dump](openocd.md): the same SWD session can also
@@ -110,20 +100,18 @@ or check and correct the device's hardware clock (RTC).
 
 ### CAN (no SWD)
 
-With a separate unmodified Air11 image as a reference, follow
-[CAN firmware dump](service_dump.md). Use the resulting `device-original.bin`
-as `as11.bin`.
+Follow [CAN firmware dump](service_dump.md) and use the resulting
+`device-original.bin` as `as11.bin`.
 
-While the device is in service mode, you can
-[back up its NOR chip or save just the OTA key](service_dump.md#optional-back-up-the-nor-chip-and-ota-key).
-The NOR is a small memory chip, separate from the firmware, holding data unique
-to your device (identity, factory calibration, the OTA key) that cannot be
-regenerated. [Later authenticated BLE updates](#later-ble-updates) need the key.
+The device stores its identity, factory calibration and Bluetooth update
+key (OTA key) on a separate memory chip. While in service mode, you can
+[back up that chip or save just the key](service_dump.md#optional-back-up-the-nor-chip-and-ota-key)
+for [later updates](#later-ble-updates).
 
 ## 3. Patch
 
-For graphical patch selection and builds, use [AirBreaker](../airbreaker.md)
-and select `air11`. From a terminal:
+In [AirBreaker](../airbreaker.md), select `air11` and choose your firmware
+file. To build from `as11.bin` in a terminal, run the following command.
 
 ```bash
 make as11
@@ -140,11 +128,14 @@ selected patch.
 
 ## 4. Flash
 
-### CAN (Path A, or Path B without SWD)
+Use only a method listed for your
+[installed bootloader](flashing.md#check-the-installed-bootloader).
 
-Connect the USB-CAN adapter using the pass-through cable described in
-[Air11 CAN Connection](../../as11/can_connection.md#connector-and-pinout).
-For a serial SLCAN adapter:
+### CAN installation
+
+Set up the [CAN connection](connection.md#can). The default update installs
+Airbreak and keeps the existing bootloader. This example uses a serial
+SLCAN adapter.
 
 ```bash
 python3 python/as11_flash.py flash \
@@ -155,7 +146,7 @@ python3 python/as11_flash.py flash \
 The upload is verified before the image is applied. The device reboots when the
 update completes.
 
-### SWD (Path B)
+### SWD installation
 
 With the programmer attached:
 
@@ -170,27 +161,26 @@ are available.
 
 ## Restoring the Original Image
 
-Over SWD:
+Over SWD, use your original backup file. If it
+[omits the bootloader](flashing.md#restoring-the-original-image), the
+installed bootloader stays in place.
 
 ```bash
 ./run-ocd.sh as11 -c "flash_new /path/to/as11-original.bin" -c shutdown
 ```
 
-If the application still runs, the backup can also be restored over CAN. See
-[Restoring the Original Image](flashing.md#restoring-the-original-image).
+If the device still starts normally, you can also
+[restore over CAN](flashing.md#restoring-the-original-image).
+This keeps the installed bootloader.
 
 ## Later BLE Updates
 
-Installing official ResMed updates over Bluetooth (BLE) requires the
-device-specific OTA key. Retrieve it once, by either method:
+Official ResMed updates over Bluetooth (BLE) require the device's OTA key.
+You can save it [over SWD](../../as11/ota_protocol.md#retrieving-the-local-ota-key)
+or [over CAN in service mode](service_dump.md#optional-back-up-the-nor-chip-and-ota-key).
 
-- **From an SWD session:** see
-  [Retrieving the local OTA key](../../as11/ota_protocol.md#retrieving-the-local-ota-key).
-- **From the device NOR over CAN:** read it in service mode; see
-  [back up the NOR chip and OTA key](service_dump.md#optional-back-up-the-nor-chip-and-ota-key).
-
-The key is optional: the standard patch also permits plain Bluetooth apply for
-later updates. See [Flashing](flashing.md#ble).
+With the standard Airbreak patches installed, you can also
+[update over Bluetooth without the key](flashing.md#ble).
 
 ## Detailed Guide
 
@@ -198,8 +188,8 @@ later updates. See [Flashing](flashing.md#ble).
 |-------|---------|
 | [Disassembly](disassembly.md) | Opening the enclosure and reaching the SWD footprint |
 | [Connection](connection.md) | SWD wiring and optional CAN hardware |
-| [OpenOCD](openocd.md) | Firmware dump, optional OTA key, and RTC sync |
-| [CAN firmware dump](service_dump.md) | Closed-case firmware dump, NOR memory-chip backup, and OTA key over the bootloader service |
+| [OpenOCD](openocd.md) | Back up the firmware, save the OTA key and set the device clock |
+| [CAN firmware dump](service_dump.md) | Back up firmware and device data without opening the case |
 | [Features](features.md) | Standard patch behavior and current limits |
 | [Patching](patching.md) | Build targets and patch selection |
 | [Flashing](flashing.md) | SWD, CAN, and BLE installation and restoring the original image |

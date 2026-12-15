@@ -1,7 +1,7 @@
 # Air11 OpenOCD and Firmware Dump
 
-Using OpenOCD to connect to the Air11 processor and back up its firmware, with
-optional OTA-key retrieval and hardware RTC correction.
+Use OpenOCD to back up the Air11 firmware. You can also save the key for
+Bluetooth updates and set the device clock.
 
 ## Dump the Firmware
 
@@ -12,12 +12,11 @@ then dump the flash in one command from the repository root:
 ./run-ocd.sh as11 -c dump -c shutdown
 ```
 
-`run-ocd.sh` loads the Air11 configuration, which initializes the STM32H753
-target and defines the helper commands; `-c` runs them without an interactive
-prompt and `-c shutdown` exits when the dump finishes. This writes the complete
-internal flash to `as11.bin` in the directory where OpenOCD was started.
-Preserve an unchanged copy under a device-specific private filename before
-patching.
+This command saves the firmware as `as11.bin` in the directory where you
+ran it. If factory protection prevents OpenOCD from reading the bootloader,
+it prints a warning and saves only the model definition and application
+as `as11-apcx.bin`. Keep an unchanged copy under a name that identifies
+the device.
 
 ## Interactive Session
 

@@ -1,10 +1,11 @@
 # Air11 Connection
 
-The first Air11 installation normally uses SWD (a wired connection to the
-device's processor, using an ST-Link programmer and a TC2050 cable on the open
-board). If a complete, unmodified firmware image is already available for local
-patching, CAN (the device's wired data link, reached with a USB-CAN adapter) can
-be used without opening the device.
+[Check the installed bootloader](flashing.md#check-the-installed-bootloader)
+before choosing a connection for the first installation. SWD connects a
+programmer directly to the board inside the case. If you already have an
+unmodified Air11 image, you can use a USB-CAN adapter or an
+[AirCANnect](https://github.com/m-kozlowski/aircannect) wireless bridge
+without opening the case.
 
 ## SWD
 
@@ -46,19 +47,18 @@ Continue with [OpenOCD and Firmware Dump](openocd.md).
 
 ## CAN
 
-CAN is the optional installation path when an unmodified firmware image is
-available for local patching. The device remains powered by its normal PSU
-while a USB-CAN adapter is connected in parallel through a pass-through cable.
+Keep the device powered by its normal PSU. Connect the USB-CAN adapter
+in parallel through a pass-through cable or use an AirCANnect bridge
+on the same CAN bus.
 
 Connector pinout, cable construction, tested adapters, and the SocketCAN setup
 are documented in [Air11 CAN Connection](../../as11/can_connection.md).
 
-The command-line target follows the host adapter:
-
-| Adapter interface | Device target |
-|-------------------|---------------|
+| Connection | Device target |
+|------------|---------------|
 | serial SLCAN on Linux | `can:/dev/ttyACM0` or `can:/dev/ttyUSB0` |
 | serial SLCAN on Windows | `can:COM5` |
 | SocketCAN | `can:can0` |
+| AirCANnect | `tcp:HOST[:PORT]` |
 
-Continue with [Patching](patching.md) after the adapter is connected.
+Once connected, continue with [Patching](patching.md).

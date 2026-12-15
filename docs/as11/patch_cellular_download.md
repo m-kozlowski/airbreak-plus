@@ -68,15 +68,16 @@ resource at the URL must remain unchanged between attempts.
 
 ## Extract the file
 
-After the state becomes `complete`, enter the bootloader service and read the
-external NOR:
+Reading the external NOR over CAN requires the
+[fgbl-service extension](../guide/as11/features.md#fgbl-service).
+Once the state becomes `complete`, enter service mode and read the chip.
 
 ```bash
 ./python/as11_flash.py -d can:/dev/ttyACM0 service read-nor nor.bin
 ./python/as11_nor_tool.py nor.bin upgrade-get downloaded.abc
 ```
 
-The bootloader service commands are documented in
-[as11_flash](../tools/as11_flash.md#bootloader-service). The staging format and
+The commands for fgbl-service are documented in
+[as11_flash](../tools/as11_flash.md#fgbl-service). The staging format and
 extraction commands are documented in
 [as11_nor_tool](../tools/as11_nor_tool.md#staged-upgrade).
