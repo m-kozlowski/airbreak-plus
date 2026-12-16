@@ -185,9 +185,8 @@ lets you back up and restore both the firmware and the data on the
 separate memory chip over CAN, even when the device cannot start normally.
 
 Airbreak adds fgbl-service by patching the stock bootloader.
-If your device runs [OpenFGBL](https://github.com/m-kozlowski/openFGBL),
-a drop-in replacement for the stock Air11 bootloader, you already have
-fgbl-service.
+If your device runs [OpenFGBL](openfgbl.md), a drop-in replacement for the
+stock Air11 bootloader, you already have fgbl-service.
 
 See [CAN firmware dump](service_dump.md) to install the patch without
 opening the case and to back up the device.

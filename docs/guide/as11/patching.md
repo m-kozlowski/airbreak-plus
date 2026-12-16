@@ -166,6 +166,8 @@ make as11 AIR11_PATCH_ARGS='--patch-backlight y --backlight-threshold-low 5 --ba
 
 ## fgbl-service
 
+If your device runs [OpenFGBL](openfgbl.md), it already has fgbl-service.
+
 The standard build includes the [fgbl-service extension](features.md#fgbl-service)
 when the input file contains a supported bootloader. If the stock
 bootloader checks firmware signatures at startup, the patched bootloader
