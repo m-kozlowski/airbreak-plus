@@ -21,7 +21,7 @@ UUID_RE = re.compile(r"^[0-9A-Fa-f]{8}-([0-9A-Fa-f]{4}-){3}[0-9A-Fa-f]{12}$")
 
 
 def _credential_key(address: str) -> str:
-    return address.upper() if MAC_RE.fullmatch(address) else address
+    return address.upper() if MAC_RE.fullmatch(address) or UUID_RE.fullmatch(address) else address
 
 
 def load_all_credentials() -> dict:
@@ -70,6 +70,31 @@ def load_credentials(address: str) -> dict:
     return load_all_credentials().get(_credential_key(address), {})
 
 
+def load_service_key(key_file: str):
+    """Return the absolute path and X25519 private key for OpenFGBL BLE."""
+    try:
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+    except ImportError as exc:
+        raise TransportError("OpenFGBL BLE key validation requires cryptography") from exc
+
+    if not isinstance(key_file, str) or not key_file.strip():
+        raise TransportError("OpenFGBL BLE service key path must be a nonempty string")
+    try:
+        path = Path(key_file).expanduser().absolute()
+        data = path.read_bytes()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise TransportError(f"cannot read BLE service key {key_file}: {exc}") from exc
+    try:
+        key = serialization.load_pem_private_key(data, password=None)
+    except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
+        raise TransportError(f"{key_file}: expected an unencrypted PEM private key") from exc
+    if not isinstance(key, X25519PrivateKey):
+        raise TransportError(f"{key_file}: expected an X25519 private key")
+    return path, key
+
+
 def save_credentials(address: str, credentials: dict) -> None:
     address = _credential_key(address)
     all_credentials = load_all_credentials()
@@ -93,10 +118,8 @@ def resolve_address(
     """Resolve a direct Bluetooth address or a shared credential alias."""
     if not target:
         raise SystemExit("no address: pass a device address or alias")
-    if MAC_RE.fullmatch(target):
+    if MAC_RE.fullmatch(target) or (allow_uuid and UUID_RE.fullmatch(target)):
         return target.upper()
-    if allow_uuid and UUID_RE.fullmatch(target):
-        return target
     for address, credentials in load_all_credentials().items():
         if credentials.get("alias") == target:
             if (expected_family is not None
@@ -112,6 +135,6 @@ def resolve_address(
 __all__ = [
     "CRED_FILE", "MAC_RE", "UUID_RE",
     "load_all_credentials", "save_all_credentials",
-    "load_credentials", "save_credentials", "credential_family",
+    "load_credentials", "save_credentials", "load_service_key", "credential_family",
     "resolve_address",
 ]

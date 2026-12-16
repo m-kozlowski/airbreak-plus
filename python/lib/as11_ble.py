@@ -17,14 +17,10 @@ import json
 import logging
 import re
 import struct
-import sys
 import threading
 import time
 
-try:
-    from bleak import BleakClient, BleakScanner
-except ImportError:
-    sys.exit("bleak not installed. Run: pip install bleak")
+from as11_ble_common import BleakClient, BleakScanner, BleLoop, RX_CHAR_UUID, TX_CHAR_UUID
 
 # lib/ is on sys.path; import the shared Transport surface.
 from as11_rpc import (
@@ -68,9 +64,6 @@ from resmed_credentials import (
 
 SERVICE_UUID = "0000fd56-0000-1000-8000-00805f9b34fb"
 AIRMINI_SERVICE_UUID = "a6220001-35f1-4b20-afae-cb089d2044aa"
-TX_CHAR_UUID = "a6220002-35f1-4b20-afae-cb089d2044aa"   # app -> device
-RX_CHAR_UUID = "a6220003-35f1-4b20-afae-cb089d2044aa"   # device -> app
-
 DEVICE_NAME_PREFIX = "ResMed"
 
 
@@ -568,7 +561,7 @@ def resolve_addr(arg: str = None) -> str:
     )
 
 
-class BleTransport:
+class BleTransport(BleLoop):
     """Sync JSON-RPC transport over BLE.
 
     Internally runs an asyncio event loop in a background thread so that
@@ -591,6 +584,7 @@ class BleTransport:
                  service_uuid: str = SERVICE_UUID,
                  tx_char_uuid: str = TX_CHAR_UUID,
                  rx_char_uuid: str = RX_CHAR_UUID) -> None:
+        super().__init__()
         self._address = resolve_address(
             address,
             allow_uuid=True,
@@ -604,8 +598,6 @@ class BleTransport:
         self._service_uuid = service_uuid
         self._tx_char_uuid = tx_char_uuid
         self._rx_char_uuid = rx_char_uuid
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._thread: threading.Thread | None = None
         self._conn: As11Connection | None = None
         self._authenticated = False
         self._notification_stop: threading.Event | None = None
@@ -630,46 +622,6 @@ class BleTransport:
         if self._conn is None:
             raise TransportError("transport not connected")
         return self._conn
-
-    def _submit(self, coro, *, timeout: float | None = None):
-        """Schedule coro onto the background loop and wait for the result."""
-        if self._loop is None:
-            raise TransportError("transport not connected")
-        fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
-        return fut.result(timeout=timeout)
-
-    def _start_loop(self) -> None:
-        ready = threading.Event()
-
-        def runner():
-            self._loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(self._loop)
-            ready.set()
-            try:
-                self._loop.run_forever()
-            finally:
-                # Drain any pending tasks cleanly.
-                pending = asyncio.all_tasks(self._loop)
-                for t in pending:
-                    t.cancel()
-                self._loop.run_until_complete(
-                    asyncio.gather(*pending, return_exceptions=True)
-                )
-                self._loop.close()
-
-        self._thread = threading.Thread(target=runner, name="ble-loop",
-                                        daemon=True)
-        self._thread.start()
-        ready.wait()
-
-    def _stop_loop(self) -> None:
-        if self._loop is None:
-            return
-        self._loop.call_soon_threadsafe(self._loop.stop)
-        if self._thread is not None:
-            self._thread.join(timeout=5.0)
-        self._loop = None
-        self._thread = None
 
     def connect(self) -> None:
         """Connect BLE, then reconnect with stored credentials if present

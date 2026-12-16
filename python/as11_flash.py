@@ -5,7 +5,7 @@ Build, upload and apply firmware images on AirSense 11 / AirCurve 11
 devices. Works over BLE, CAN, and AirCANnect TCP; transport selected with
 -d/--device:
 
-    -d ble:<mac|alias>          BLE
+    -d ble:<mac|uuid|alias>     BLE (service also accepts the advertised OpenFGBL name)
     -d can:<target>             CAN target (slcan, socketcan, or waveshare)
     -d tcp:<host>[:<port>]      AirCANnect TCP bridge (default port 39011)
     --addr <x>                  same as -d ble:<x>
@@ -21,7 +21,7 @@ Device-touching subcommands:
     upload     push and verify a pre-built .abc; apply only when requested
     flash      build .abc from firmware, upload, and apply by transport default
     apply      apply a previously uploaded and verified .abc by file or hash
-    service    use the bootloader service over CAN or AirCANnect TCP
+    service    use the bootloader service over CAN, AirCANnect TCP or OpenFGBL BLE
 
 Apply-mode flags, highest precedence first:
     --apply-plain          ApplyUpgrade (unauthenticated)
@@ -1042,6 +1042,8 @@ def build_service_client(args):
     )
 
     spec = _resolve_device_spec(args)
+    if args.service_key_file is not None and not spec.startswith("ble:"):
+        raise SystemExit("service --key-file applies only to OpenFGBL BLE")
     if spec.startswith("can:"):
         target = spec[4:]
         if not target:
@@ -1061,9 +1063,19 @@ def build_service_client(args):
         )
         return client, transport
 
+    if args.block_size is not None:
+        raise SystemExit("--block-size applies only to direct CAN service transport")
+
+    if spec.startswith("ble:"):
+        target = spec[4:]
+        if not target:
+            raise SystemExit("ble: service needs an OpenFGBL name, MAC, UUID or alias")
+        from as11_ble_service import BleServiceTransport
+        transport = BleServiceTransport(target, key_file=args.service_key_file)
+        transport.connect()
+        return ServicePacketClient(transport), transport
+
     if spec.startswith("tcp:"):
-        if args.block_size is not None:
-            raise SystemExit("--block-size applies only to direct CAN service transport")
         target = spec[4:]
         if not target:
             raise SystemExit("tcp: spec needs host[:port]")
@@ -1076,7 +1088,7 @@ def build_service_client(args):
         return ServicePacketClient(transport), transport
 
     raise SystemExit(
-        "service mode requires -d can:<target> or tcp:<host>[:<port>]"
+        "service mode requires -d ble:<target>, can:<target> or tcp:<host>[:<port>]"
     )
 
 
@@ -1558,12 +1570,15 @@ def cmd_targets(_args) -> int:
 
 
 def _connect_service_or_enter(args, *, entry_timeout: float):
+    ble = _resolve_device_spec(args).startswith("ble:")
     client, transport = build_service_client(args)
     try:
-        info = client.info(timeout=min(args.timeout, 1.0))
+        info = client.info(timeout=args.timeout if ble else min(args.timeout, 1.0))
     except (TimeoutError, TransportError) as exc:
         log.debug("service INFO probe failed: %s", exc)
         transport.close()
+        if ble:
+            raise
         client, transport = build_service_client(args)
         try:
             info = _service_enter(client, transport, entry_timeout=entry_timeout)
@@ -1575,14 +1590,20 @@ def _connect_service_or_enter(args, *, entry_timeout: float):
     return client, transport, info
 
 
-def cmd_service(args) -> int:
-    service_flash = None
+def _prepare_service_command(args, default_timeout=None):
+    if args.timeout is None:
+        args.timeout = default_timeout or (30.0 if args.service_cmd in ("enter", "diagnostics") else 5.0)
     if args.service_cmd == "flash":
         target = resolve_target_from_args(args)
         check_danger_ack(args, target)
         # Decide the signature policy once the running service reports its state.
-        service_flash = prepare_payload(args, target, signatures=SignaturePolicy.IGNORE)
+        return prepare_payload(args, target, signatures=SignaturePolicy.IGNORE)
+    return None
 
+
+def cmd_service(args) -> int:
+    default_timeout = args.timeout
+    service_flash = _prepare_service_command(args)
     if args.service_cmd in ("enter", "flash") or getattr(args, "enter", False):
         entry_timeout = args.timeout if args.service_cmd == "enter" else 30.0
         client, transport, info = _connect_service_or_enter(
@@ -1592,158 +1613,197 @@ def cmd_service(args) -> int:
         client, transport = build_service_client(args)
         info = None
     try:
-        if args.service_cmd == "info":
-            info = client.info(timeout=args.timeout)
-        if info is not None:
-            _print_service_identity(info)
-        if args.service_cmd in ("info", "enter"):
-            if info.supports_diagnostics:
-                _print_service_entry(client.entry_summary(timeout=args.timeout))
-            return 0
-
-        if args.service_cmd == "diagnostics":
-            info = client.info(timeout=args.timeout)
-            report = client.diagnostics(full=args.full, timeout=args.timeout)
-            if args.json:
-                print(json.dumps({
-                    "service_version": ".".join(map(str, info.service_version)),
-                    "fgbl_build_id": info.fgbl_build_id,
-                    "diagnostics": asdict(report),
-                }, indent=2))
-            else:
-                _print_service_identity(info)
-                _print_service_entry(report)
-                _print_service_checks(report.checks)
-            return 0
-
-        if args.service_cmd == "security-info":
-            _print_service_security(client.security_info(timeout=args.timeout))
-            return 0
-
-        if args.service_cmd in ("enable-security", "disable-security"):
-            if args.service_cmd == "enable-security":
-                client.enable_security(timeout=args.timeout)
-                print("FGBL protection requested for the next reset.")
-            else:
-                client.disable_security(timeout=args.timeout)
-                print("OpenFGBL verified that FGBL protection is off.")
-            client.reset(timeout=args.timeout)
-            print("Reset requested. Verify protection with service security-info or _SBE after boot.")
-            return 0
-
-        if args.service_cmd == "flash":
-            from as11_service import MAX_WRITE_DATA
-
-            target_region = service_flash.target
-            bid = known_boot_id(client.info(timeout=args.timeout).fgbl_build_id)
-            enforced = bool(as11_bootloader(bid).signed_blocks)
-            apcx_key_digests = None
-            if openfgbl_version(bid) is not None and "FGBL" not in target_region.blocks:
-                security = client.security_info(timeout=args.timeout)
-                enforced = security.apcx_signatures_required
-                if enforced is None:
-                    raise SystemExit("OpenFGBL did not report its CONF/APPL signature policy")
-                if enforced:
-                    apcx_key_digests = security.public_key_digests
-            elif enforced:
-                security = client.security_info(timeout=args.timeout)
-                enforced = (security.boot_signatures_enforced if "FGBL" in target_region.blocks
-                            else security.apcx_signatures_required)
-            signatures = SignaturePolicy.ENFORCE
-            if enforced is False and (
-                "FGBL" not in target_region.blocks or service_flash.has_boot_signature_bypass()
-            ):
-                signatures = SignaturePolicy.IGNORE
-            verify_device_payload(bid, service_flash, apcx_key_digests=apcx_key_digests,
-                                  allow_crc_mismatch=args.force, signatures=signatures)
-            (service_target, _target_name, target_start, target_size,
-             erase_size, program_size) = _service_storage("flash")
-            _service_write(
-                client, service_target, target_region.code,
-                target_region.flash_start, target_region.size,
-                service_flash.data,
-                target_start=target_start,
-                target_size=target_size,
-                erase_size=erase_size,
-                program_size=program_size,
-                max_write_data=MAX_WRITE_DATA,
-                timeout=args.timeout,
-            )
-            client.reset(timeout=args.timeout)
-            time.sleep(0.1)
-            print("Reset requested.")
-            return 0
-
-        if args.service_cmd == "reset":
-            client.reset(timeout=args.timeout)
-            print("Reset requested.")
-            return 0
-
-        if args.service_cmd == "ota-key":
-            from as11_nor import OTA_KEY, NorFormatError
-            from as11_service import TARGET_SPIN
-
-            value = client.read(TARGET_SPIN, OTA_KEY.offset, OTA_KEY.size, timeout=args.timeout)
-            try:
-                text = OTA_KEY.hex_text(value)
-            except NorFormatError as exc:
-                raise SystemExit(str(exc)) from exc
-            path = Path(args.file)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="ascii")
-            print(f"Saved OTA key to {args.file}")
-            return 0
-
-        if args.service_cmd == "read-rtc-bkp":
-            from as11_service import RTC_BKP_COUNT, TARGET_RTCB
-
-            start = 0 if args.index is None else args.index
-            count = RTC_BKP_COUNT if args.index is None else 1
-            data = client.read(TARGET_RTCB, start * 4, count * 4, timeout=args.timeout)
-            for position in range(count):
-                value = int.from_bytes(data[position * 4:position * 4 + 4], "little")
-                print(f"BKP{start + position}R: 0x{value:08X}")
-            return 0
-
-        if args.service_cmd == "write-rtc-bkp":
-            from as11_service import TARGET_RTCB
-
-            client.write(TARGET_RTCB, args.index * 4, args.value.to_bytes(4, "little"), timeout=args.timeout)
-            print(f"BKP{args.index}R: 0x{args.value:08X}")
-            return 0
-
-        if args.service_cmd in ("read-flash", "read-nor", "read-bkpsram", "read-sram"):
-            (target, target_name, offset, length, _target_start, _target_size,
-             _erase_size, _program_size) = _service_range(
-                args.service_cmd.removeprefix("read-"), args.selection, read=True
-            )
-            _service_read_to_file(
-                client, target, target_name, offset, length,
-                Path(args.file), timeout=args.timeout,
-            )
-            return 0
-
-        if args.service_cmd in ("write-flash", "write-nor", "write-bkpsram", "write-sram"):
-            from as11_service import MAX_WRITE_DATA
-
-            (target, target_name, offset, length, target_start, target_size,
-             erase_size, program_size) = _service_range(
-                args.service_cmd.removeprefix("write-"), args.selection
-            )
-
-            _service_write(
-                client, target, target_name, offset, length,
-                Path(args.file), target_start=target_start,
-                target_size=target_size, erase_size=erase_size,
-                program_size=program_size,
-                max_write_data=MAX_WRITE_DATA,
-                timeout=args.timeout,
-            )
-            return 0
-
-        raise SystemExit(f"unknown service command {args.service_cmd!r}")
+        if args.service_cmd == "session":
+            _service_session(client, info, default_timeout)
+        else:
+            _run_service_command(client, args, service_flash, info)
+        return 0
     finally:
         transport.close()
+
+
+def _service_session(client, info, default_timeout) -> None:
+    from as11_service import ServiceResponseError
+    from as11_session import session_commands
+
+    parser = argparse.ArgumentParser(prog="service", epilog="Use help COMMAND, or quit to disconnect.")
+    _add_service_commands(parser, in_session=True)
+    interactive = sys.stdin.isatty()
+    if interactive:
+        _print_service_identity(info or client.info(timeout=default_timeout or 5.0))
+        print("Type help for commands or quit to disconnect.")
+
+    for tokens in session_commands(parser, "service> ", fail_fast=not interactive):
+        try:
+            args = parser.parse_args(tokens)
+            service_flash = _prepare_service_command(args, default_timeout)
+            if _run_service_command(client, args, service_flash):
+                break
+        except SystemExit as exc:
+            if exc.code == 0:
+                continue
+            if not interactive:
+                raise
+            if isinstance(exc.code, str):
+                print(exc.code, file=sys.stderr)
+        except (ServiceResponseError, ImageError, FileNotFoundError, IsADirectoryError, PermissionError) as exc:
+            if not interactive:
+                raise
+            print(f"error: {exc}", file=sys.stderr)
+
+
+def _run_service_command(client, args, service_flash, info=None) -> bool:
+    """Run one command on the open transport and report whether it sent RESET."""
+    if args.service_cmd == "info":
+        info = client.info(timeout=args.timeout)
+    if info is not None:
+        _print_service_identity(info)
+    if args.service_cmd in ("info", "enter"):
+        if info.supports_diagnostics:
+            _print_service_entry(client.entry_summary(timeout=args.timeout))
+        return False
+
+    if args.service_cmd == "diagnostics":
+        info = client.info(timeout=args.timeout)
+        report = client.diagnostics(full=args.full, timeout=args.timeout)
+        if args.json:
+            print(json.dumps({
+                "service_version": ".".join(map(str, info.service_version)),
+                "fgbl_build_id": info.fgbl_build_id,
+                "diagnostics": asdict(report),
+            }, indent=2))
+        else:
+            _print_service_identity(info)
+            _print_service_entry(report)
+            _print_service_checks(report.checks)
+        return False
+
+    if args.service_cmd == "security-info":
+        _print_service_security(client.security_info(timeout=args.timeout))
+        return False
+
+    if args.service_cmd in ("enable-security", "disable-security"):
+        if args.service_cmd == "enable-security":
+            client.enable_security(timeout=args.timeout)
+            print("FGBL protection requested for the next reset.")
+        else:
+            client.disable_security(timeout=args.timeout)
+            print("OpenFGBL verified that FGBL protection is off.")
+        client.reset(timeout=args.timeout)
+        print("Reset requested. Verify protection with service security-info or _SBE after boot.")
+        return True
+
+    if args.service_cmd == "flash":
+        from as11_service import MAX_WRITE_DATA
+
+        target_region = service_flash.target
+        bid = known_boot_id(client.info(timeout=args.timeout).fgbl_build_id)
+        enforced = bool(as11_bootloader(bid).signed_blocks)
+        apcx_key_digests = None
+        if openfgbl_version(bid) is not None and "FGBL" not in target_region.blocks:
+            security = client.security_info(timeout=args.timeout)
+            enforced = security.apcx_signatures_required
+            if enforced is None:
+                raise SystemExit("OpenFGBL did not report its CONF/APPL signature policy")
+            if enforced:
+                apcx_key_digests = security.public_key_digests
+        elif enforced:
+            security = client.security_info(timeout=args.timeout)
+            enforced = (security.boot_signatures_enforced if "FGBL" in target_region.blocks
+                        else security.apcx_signatures_required)
+        signatures = SignaturePolicy.ENFORCE
+        if enforced is False and (
+            "FGBL" not in target_region.blocks or service_flash.has_boot_signature_bypass()
+        ):
+            signatures = SignaturePolicy.IGNORE
+        verify_device_payload(bid, service_flash, apcx_key_digests=apcx_key_digests,
+                              allow_crc_mismatch=args.force, signatures=signatures)
+        (service_target, _target_name, target_start, target_size,
+         erase_size, program_size) = _service_storage("flash")
+        _service_write(
+            client, service_target, target_region.code,
+            target_region.flash_start, target_region.size,
+            service_flash.data,
+            target_start=target_start,
+            target_size=target_size,
+            erase_size=erase_size,
+            program_size=program_size,
+            max_write_data=MAX_WRITE_DATA,
+            timeout=args.timeout,
+        )
+        client.reset(timeout=args.timeout)
+        time.sleep(0.1)
+        print("Reset requested.")
+        return True
+
+    if args.service_cmd == "reset":
+        client.reset(timeout=args.timeout)
+        print("Reset requested.")
+        return True
+
+    if args.service_cmd == "ota-key":
+        from as11_nor import OTA_KEY, NorFormatError
+        from as11_service import TARGET_SPIN
+
+        value = client.read(TARGET_SPIN, OTA_KEY.offset, OTA_KEY.size, timeout=args.timeout)
+        try:
+            text = OTA_KEY.hex_text(value)
+        except NorFormatError as exc:
+            raise SystemExit(str(exc)) from exc
+        path = Path(args.file)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="ascii")
+        print(f"Saved OTA key to {args.file}")
+        return False
+
+    if args.service_cmd == "read-rtc-bkp":
+        from as11_service import RTC_BKP_COUNT, TARGET_RTCB
+
+        start = 0 if args.index is None else args.index
+        count = RTC_BKP_COUNT if args.index is None else 1
+        data = client.read(TARGET_RTCB, start * 4, count * 4, timeout=args.timeout)
+        for position in range(count):
+            value = int.from_bytes(data[position * 4:position * 4 + 4], "little")
+            print(f"BKP{start + position}R: 0x{value:08X}")
+        return False
+
+    if args.service_cmd == "write-rtc-bkp":
+        from as11_service import TARGET_RTCB
+
+        client.write(TARGET_RTCB, args.index * 4, args.value.to_bytes(4, "little"), timeout=args.timeout)
+        print(f"BKP{args.index}R: 0x{args.value:08X}")
+        return False
+
+    if args.service_cmd in ("read-flash", "read-nor", "read-bkpsram", "read-sram"):
+        (target, target_name, offset, length, _target_start, _target_size,
+         _erase_size, _program_size) = _service_range(
+            args.service_cmd.removeprefix("read-"), args.selection, read=True
+        )
+        _service_read_to_file(
+            client, target, target_name, offset, length,
+            Path(args.file), timeout=args.timeout,
+        )
+        return False
+
+    if args.service_cmd in ("write-flash", "write-nor", "write-bkpsram", "write-sram"):
+        from as11_service import MAX_WRITE_DATA
+
+        (target, target_name, offset, length, target_start, target_size,
+         erase_size, program_size) = _service_range(
+            args.service_cmd.removeprefix("write-"), args.selection
+        )
+
+        _service_write(
+            client, target, target_name, offset, length,
+            Path(args.file), target_start=target_start,
+            target_size=target_size, erase_size=erase_size,
+            program_size=program_size,
+            max_write_data=MAX_WRITE_DATA,
+            timeout=args.timeout,
+        )
+        return False
+
+    raise SystemExit(f"unknown service command {args.service_cmd!r}")
 
 
 def _print_service_identity(info) -> None:
@@ -2523,8 +2583,9 @@ def _add_device_args(p: argparse.ArgumentParser, *, show_help: bool = True) -> N
     _add_debug_arg(p)
     g = p.add_argument_group("device selection")
     g.add_argument("-d", "--device", default=suppr,
-                   help=("device spec: ble:<mac|alias>, can:<port>, "
-                         "tcp:<host>[:<port>] (env: AS11_DEVICE)") if show_help else suppr)
+                   help=("device spec: ble:<address|alias>, can:<port>, tcp:<host>[:<port>] "
+                         "(env: AS11_DEVICE). BLE service also accepts the advertised OpenFGBL name.")
+                   if show_help else suppr)
     g.add_argument("--addr", default=suppr,
                    help=("BLE target (compat for -d ble:<x>)"
                          if show_help else suppr))
@@ -2596,6 +2657,110 @@ def _add_service_link_args(p: argparse.ArgumentParser, *, defaults: bool,
         metavar="FRAMES",
         help="direct CAN receive block size, 0 for unlimited (default: 255)",
     )
+    p.add_argument(
+        "--key-file", dest="service_key_file", metavar="PATH",
+        default=None if defaults else argparse.SUPPRESS,
+        help="OpenFGBL BLE client X25519 private key (PEM), overrides the device's serviceKeyFile",
+    )
+
+
+def _add_service_commands(parser, *, in_session=False):
+    commands = parser.add_subparsers(dest="service_cmd", required=True)
+
+    def command(name, *, enter=False, timeout_help="service response timeout (default: 5)", **options):
+        sub = commands.add_parser(name, **options)
+        if in_session:
+            sub.add_argument("--timeout", type=_service_timeout, metavar="SECONDS", help=timeout_help)
+        else:
+            _add_device_args(sub, show_help=False)
+            _add_service_link_args(sub, defaults=False, timeout_help=timeout_help)
+            if enter:
+                sub.add_argument("--enter", action="store_true", help="enter service mode first, as service enter does")
+        return sub
+
+    if not in_session:
+        command("session", enter=True, help="run service commands on one connection",
+                description="Enter service commands without the service prefix. Use help or quit at the prompt.",
+                timeout_help="default response timeout for commands in this session")
+        command("enter", help="enter service mode during reset or connect to an active BLE service",
+                timeout_help="CAN entry window (default: 30)")
+    command("info", help="show service identity and entry reason")
+    p_s_diag = command("diagnostics", help="report service entry details and run read-only checks",
+                       timeout_help="diagnostic scan timeout (default: 30)")
+    p_s_diag.add_argument("--full", action="store_true", help="also scan the staged OTA payload on OpenFGBL")
+    p_s_diag.add_argument("--json", action="store_true", help="print the report as JSON with numeric codes")
+
+    command("security-info", help="show flash protection and firmware signature requirements")
+    for name, summary, description in (
+            ("enable-security", "request FGBL protection and reset",
+             "Request FGBL protection and reset the device. Removing protection may require erasing flash."),
+            ("disable-security", "remove OpenFGBL protection and reset",
+             "Remove OpenFGBL protection and reset the device after verification.")):
+        p_s_change = command(name, enter=True, help=summary, description=description, allow_abbrev=False)
+        p_s_change.add_argument("--confirm-security-change", action="store_true", required=True,
+                                help="confirm changing FGBL protection and resetting the device")
+
+    command("reset", help="leave service mode and reset")
+    p_s_flash = command("flash", help="program firmware and reset" if in_session else
+                        "enter service mode, program firmware, and reset")
+    _add_input_args(p_s_flash)
+    p_s_flash.add_argument(
+        "--block", metavar="NAME",
+        help="select CONF, APPL, APCX, FGBL, or FGCB from the supplied "
+             "firmware regions",
+    )
+    p_s_flash.add_argument(
+        "--include-bootloader", action="store_true",
+        help="include FGBL; with --full and no --block, select the complete "
+             "FGCB target",
+    )
+    p_s_flash.add_argument(
+        "--fix-crc", action="store_true",
+        help="recompute and patch CRC16-CCITT footers in memory before "
+             "programming",
+    )
+    p_s_flash.add_argument("--force", action="store_true", help=_FORCE_CRC_HELP)
+
+    p_s_bkp_read = command("read-rtc-bkp", enter=True, help="show RTC backup register values")
+    p_s_bkp_read.add_argument("index", nargs="?", type=_service_bkp_index,
+                              metavar="INDEX", help="0..31 or BKP3R; omit to read all")
+
+    p_s_bkp_write = command("write-rtc-bkp", help="write one RTC backup register")
+    p_s_bkp_write.add_argument("index", type=_service_bkp_index, metavar="INDEX",
+                               help="0..31 or BKP3R")
+    p_s_bkp_write.add_argument("value", type=_service_u32, metavar="VALUE",
+                               help="unsigned 32-bit value, decimal or 0x-prefixed hex")
+
+    for name, selection_help in (
+            ("read-flash", "optional REGION or absolute OFFSET LENGTH"),
+            ("read-nor", "optional VOLUME (settings, datalog, upgrade, nor:N) or physical OFFSET LENGTH"),
+            ("read-bkpsram", "optional OFFSET LENGTH"),
+            ("read-sram", "optional absolute OFFSET LENGTH"),
+            ("ota-key", None)):
+        p_s_read = command(
+            name, enter=True, help="save the device OTA key as hex" if name == "ota-key" else "read storage to a raw file"
+        )
+        p_s_read.add_argument("file", help="output file")
+        if selection_help:
+            p_s_read.add_argument(
+                "selection", nargs="*", metavar="RANGE",
+                help=f"{selection_help}; omit for the complete target",
+            )
+
+    for name, selection_help in (
+            ("write-flash", "optional REGION or absolute OFFSET LENGTH"),
+            ("write-nor", "optional physical OFFSET LENGTH"),
+            ("write-bkpsram", "optional OFFSET LENGTH"),
+            ("write-sram", "absolute OFFSET LENGTH")):
+        p_s_write = command(
+            name, help="write storage from a raw file"
+        )
+        p_s_write.add_argument("file", help="input file")
+        p_s_write.add_argument(
+            "selection", nargs=2 if name == "write-sram" else "*", metavar="RANGE",
+            help=(selection_help if name == "write-sram" else
+                  f"{selection_help}; omit for the complete target"),
+        )
 
 
 def main(argv=None) -> int:
@@ -2688,133 +2853,17 @@ def main(argv=None) -> int:
 
     # Bootloader service mode
     p_s = sub.add_parser(
-        "service", help="communicate with the bootloader service"
+        "service", help="communicate with the bootloader service",
+        description=("For BLE, enter OpenFGBL service on the device first. Use -d ble:<name> "
+                     "with the advertised OpenFGBL name, address or alias. Press Start/Stop when prompted."),
     )
     _add_device_args(p_s, show_help=False)
     _add_service_link_args(p_s, defaults=True)
-    service_sub = p_s.add_subparsers(dest="service_cmd", required=True)
-
-    p_s_info = service_sub.add_parser("info", help="show service identity and entry reason")
-    _add_device_args(p_s_info, show_help=False)
-    _add_service_link_args(p_s_info, defaults=False)
-
-    p_s_diag = service_sub.add_parser("diagnostics", help="report service entry details and run read-only checks")
-    _add_device_args(p_s_diag, show_help=False)
-    _add_service_link_args(p_s_diag, defaults=False, timeout_help="diagnostic scan timeout (default: 30)")
-    p_s_diag.add_argument("--full", action="store_true", help="also scan the staged OTA payload on OpenFGBL")
-    p_s_diag.add_argument("--json", action="store_true", help="print the report as JSON with numeric codes")
-
-    p_s_security = service_sub.add_parser("security-info", help="show flash protection and firmware signature requirements")
-    _add_device_args(p_s_security, show_help=False)
-    _add_service_link_args(p_s_security, defaults=False)
-
-    for command, summary, description in (
-            ("enable-security", "request FGBL protection and reset",
-             "Request FGBL protection and reset the device. Removing protection may require erasing flash."),
-            ("disable-security", "remove OpenFGBL protection and reset",
-             "Remove OpenFGBL protection and reset the device after verification.")):
-        p_s_change = service_sub.add_parser(command, help=summary, description=description, allow_abbrev=False)
-        _add_device_args(p_s_change, show_help=False)
-        _add_service_link_args(p_s_change, defaults=False)
-        p_s_change.add_argument("--confirm-security-change", action="store_true", required=True,
-                                help="confirm changing FGBL protection and resetting the device")
-        p_s_change.add_argument("--enter", action="store_true", help="enter service mode first, as service enter does")
-
-    p_s_enter = service_sub.add_parser(
-        "enter", help="enter service mode during a reset"
-    )
-    _add_device_args(p_s_enter, show_help=False)
-    _add_service_link_args(
-        p_s_enter, defaults=False,
-        timeout_help="CAN entry window (default: 30)",
-    )
-    p_s_reset = service_sub.add_parser("reset", help="leave service mode and reset")
-    _add_device_args(p_s_reset, show_help=False)
-    _add_service_link_args(p_s_reset, defaults=False)
-
-    p_s_flash = service_sub.add_parser(
-        "flash", help="enter service mode, program firmware, and reset"
-    )
-    _add_device_args(p_s_flash, show_help=False)
-    _add_service_link_args(p_s_flash, defaults=False)
-    _add_input_args(p_s_flash)
-    p_s_flash.add_argument(
-        "--block", metavar="NAME",
-        help="select CONF, APPL, APCX, FGBL, or FGCB from the supplied "
-             "firmware regions",
-    )
-    p_s_flash.add_argument(
-        "--include-bootloader", action="store_true",
-        help="include FGBL; with --full and no --block, select the complete "
-             "FGCB target",
-    )
-    p_s_flash.add_argument(
-        "--fix-crc", action="store_true",
-        help="recompute and patch CRC16-CCITT footers in memory before "
-             "programming",
-    )
-    p_s_flash.add_argument("--force", action="store_true", help=_FORCE_CRC_HELP)
-
-    p_s_bkp_read = service_sub.add_parser("read-rtc-bkp", help="show RTC backup register values")
-    _add_device_args(p_s_bkp_read, show_help=False)
-    _add_service_link_args(p_s_bkp_read, defaults=False)
-    p_s_bkp_read.add_argument("index", nargs="?", type=_service_bkp_index,
-                              metavar="INDEX", help="0..31 or BKP3R; omit to read all")
-    p_s_bkp_read.add_argument("--enter", action="store_true",
-                              help="enter service mode first, as service enter does")
-
-    p_s_bkp_write = service_sub.add_parser("write-rtc-bkp", help="write one RTC backup register")
-    _add_device_args(p_s_bkp_write, show_help=False)
-    _add_service_link_args(p_s_bkp_write, defaults=False)
-    p_s_bkp_write.add_argument("index", type=_service_bkp_index, metavar="INDEX",
-                               help="0..31 or BKP3R")
-    p_s_bkp_write.add_argument("value", type=_service_u32, metavar="VALUE",
-                               help="unsigned 32-bit value, decimal or 0x-prefixed hex")
-
-    for command, selection_help in (
-            ("read-flash", "optional REGION or absolute OFFSET LENGTH"),
-            ("read-nor", "optional VOLUME (settings, datalog, upgrade, nor:N) or physical OFFSET LENGTH"),
-            ("read-bkpsram", "optional OFFSET LENGTH"),
-            ("read-sram", "optional absolute OFFSET LENGTH"),
-            ("ota-key", None)):
-        p_s_read = service_sub.add_parser(
-            command, help="save the device OTA key as hex" if command == "ota-key" else "read storage to a raw file"
-        )
-        _add_device_args(p_s_read, show_help=False)
-        _add_service_link_args(p_s_read, defaults=False)
-        p_s_read.add_argument("file", help="output file")
-        if selection_help:
-            p_s_read.add_argument(
-                "selection", nargs="*", metavar="RANGE",
-                help=f"{selection_help}; omit for the complete target",
-            )
-        p_s_read.add_argument(
-            "--enter", action="store_true",
-            help="enter service mode first, as service enter does",
-        )
-
-    for command, selection_help in (
-            ("write-flash", "optional REGION or absolute OFFSET LENGTH"),
-            ("write-nor", "optional physical OFFSET LENGTH"),
-            ("write-bkpsram", "optional OFFSET LENGTH"),
-            ("write-sram", "absolute OFFSET LENGTH")):
-        p_s_write = service_sub.add_parser(
-            command, help="write storage from a raw file"
-        )
-        _add_device_args(p_s_write, show_help=False)
-        _add_service_link_args(p_s_write, defaults=False)
-        p_s_write.add_argument("file", help="input file")
-        p_s_write.add_argument(
-            "selection", nargs=2 if command == "write-sram" else "*", metavar="RANGE",
-            help=(selection_help if command == "write-sram" else
-                  f"{selection_help}; omit for the complete target"),
-        )
+    _add_service_commands(p_s)
     p_s.set_defaults(func=cmd_service)
 
     args = ap.parse_args(argv)
     _explicit_device_spec(args)
-    if args.cmd == "service" and args.timeout is None:
-        args.timeout = 30.0 if args.service_cmd in ("enter", "diagnostics") else 5.0
     if getattr(args, "debug", False):
         logging.getLogger().setLevel(logging.DEBUG)
 

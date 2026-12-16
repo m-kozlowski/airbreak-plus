@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Binary CAN protocol for the AS11 bootloader service."""
+"""Binary packet protocol for the AS11 bootloader service."""
 
 from __future__ import annotations
 
@@ -103,6 +103,7 @@ _ERASE = struct.Struct("<BII")
 _WRITE = struct.Struct("<BI")
 _READ_LZ4_RESPONSE = struct.Struct("<BH")
 _WRITE_LZ4 = struct.Struct("<BIH")
+SERVICE_HEADER_SIZE = _HEADER.size
 MAX_REQUEST_PAYLOAD = ISOTP_MAX_PACKET_SIZE - _HEADER.size - _CRC.size
 MAX_RESPONSE_PACKET_SIZE = ISOTP_MAX_PACKET_SIZE
 MAX_RESPONSE_PAYLOAD = MAX_RESPONSE_PACKET_SIZE - _HEADER.size - _CRC.size
@@ -540,6 +541,18 @@ def encode_packet(packet: ServicePacket) -> bytes:
     return body + _CRC.pack(binascii.crc_hqx(body, 0xFFFF))
 
 
+def response_packet_size(header: bytes) -> int:
+    """Bound a streamed service reply before receiving its payload."""
+    if len(header) != _HEADER.size:
+        raise FramingError(f"service header has {len(header)} bytes, expected {_HEADER.size}")
+    if header[0] != PACKET_MAGIC:
+        raise FramingError(f"service response has bad magic 0x{header[0]:02X}")
+    size = _HEADER.size + _HEADER.unpack(header)[-1] + _CRC.size
+    if size > MAX_RESPONSE_PACKET_SIZE:
+        raise FramingError(f"service response declares {size} bytes, limit is {MAX_RESPONSE_PACKET_SIZE}")
+    return size
+
+
 def decode_packet(data: bytes) -> ServicePacket:
     if len(data) < _HEADER.size + _CRC.size:
         raise ValueError(f"service packet is too short ({len(data)} bytes)")
@@ -832,7 +845,11 @@ class ServicePacketClient(_ServiceClient):
             raise FramingError(
                 f"service response framing failed: {exc}"
             ) from exc
-        return self._accept_response(response, command, sequence)
+        result = self._accept_response(response, command, sequence)
+        confirm = getattr(self.packet_transport, "confirm_service_response", None)
+        if confirm is not None and not result and command in (COMMAND_RESET, COMMAND_ENABLE_SECURITY):
+            confirm(command, sequence, timeout=timeout)
+        return result
 
     def enter(self, *, timeout: float = 35.0) -> ServiceInfo:
         payload = self.request(

@@ -47,8 +47,9 @@ as11_config.py spool [TYPE] --input FILE [OPTIONS]
 Reads and writes settings, calls JSON-RPC methods, streams measurements, and
 subscribes to events and value changes. Downloads and decodes Air11 spools
 (waveforms, profile snapshots, diagnostic errors) and retrieves AirMini logged
-data. Manages Bluetooth pairing and device aliases, stores Air11 OTA keys,
-and looks up Air11 variables, groups, and selectors offline.
+data. Manages Bluetooth pairing, device aliases, Air11 OTA keys and
+OpenFGBL BLE client key paths. Looks up Air11 variables, groups and
+selectors offline.
 
 ## Arguments
 
@@ -381,19 +382,25 @@ devices pair TARGET [--passkey CODE]
 devices alias TARGET NAME
 devices unalias NAME
 devices ota-key TARGET [KEY | --key HEX64 | --key-file FILE | --clear]
+devices service-key TARGET [PATH | --key-file PATH | --clear]
 ```
 
 Manage Bluetooth devices. See [Connection](#connection) for Bluetooth target formats.
-`KEY` and `HEX64` accept 64 hexadecimal digits; `FILE` contains 32 raw bytes or hex text.
+
+- For `ota-key`, `KEY` and `HEX64` accept 64 hexadecimal digits. `FILE`
+  contains 32 raw bytes or hex text.
+- `service-key` accepts an Air11 MAC address or UUID even before pairing.
+  `PATH` must point to an unencrypted X25519 private key in PEM format.
 
 | Command | Operation |
 |---------|-----------|
 | `scan` | List matching BLE advertisements. The default timeout is 10 s. Use `--all` to remove filters. |
-| `list` | List stored devices by address, family (`as11` or `mini`), and alias; default subcommand |
+| `list` (default) | List stored devices by address, family (`as11` or `mini`) and alias, with OTA key availability and OpenFGBL BLE client key fingerprints |
 | `pair` | Pair with a device; prompts when the passkey is omitted |
 | `alias` | Assign an alias |
 | `unalias` | Remove an alias |
 | `ota-key` | Store an Air11 OTA key, remove it with `--clear`, or report its status by default |
+| `service-key` | Store the absolute path to the [OpenFGBL BLE client key](as11_flash.md#openfgbl-over-ble), clear it with `--clear`, or show the path and full fingerprint by default |
 
 ```sh
 as11_config.py devices pair AA:BB:CC:DD:EE:FF
@@ -407,6 +414,10 @@ as11_config.py devices ota-key bedroom --key-file ota-key.hex
 transfer diagnostics go to stderr. `known` and `devices` print text tables.
 Spool formats are listed under [spool](#spool).
 
+In `devices list`, `serviceKey` shows the first 12 hex digits of the public
+key's SHA-256 fingerprint. It is blank if no key is set or `unavailable`
+if the key cannot be loaded.
+
 ## Environment
 
 | Variable | Meaning |
@@ -419,7 +430,7 @@ Spool formats are listed under [spool](#spool).
 
 | File | Use |
 |------|-----|
-| `~/.as11_ble.json` | Pairing credentials, aliases, and optional OTA keys |
+| `~/.as11_ble.json` | Pairing credentials, aliases, OTA keys and OpenFGBL BLE client key paths |
 | `$XDG_STATE_HOME/airsense11/as11_config_history` | Session history when `XDG_STATE_HOME` is set |
 | `~/.as11_config_history` | Default session history path |
 | `spool -o FILE` / `spool -i FILE` | Raw binary spool payload |

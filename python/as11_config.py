@@ -20,14 +20,12 @@ Compat aliases:
 from __future__ import annotations
 
 import argparse
-import atexit
 import base64
 import hashlib
 import json
 import logging
 import math
 import os
-import shlex
 import sys
 import time
 from contextlib import nullcontext
@@ -138,9 +136,6 @@ def _normalize_cli_args(argv: list[str] | None) -> list[str]:
     return args
 
 
-SESSION_META_COMMANDS = ("quit", "exit", "q", "help")
-
-
 def session_history_path() -> Path:
     env = os.environ.get("AS11_SESSION_HISTORY")
     if env:
@@ -151,37 +146,7 @@ def session_history_path() -> Path:
     return Path.home() / ".as11_config_history"
 
 
-def setup_session_readline(command_names: tuple[str, ...]) -> None:
-    """Enable persistent history and tab completion for an interactive session."""
-    if not sys.stdin.isatty():
-        return
-    try:
-        import readline  # type: ignore
-    except ImportError:
-        return
-
-    history = session_history_path()
-    try:
-        history.parent.mkdir(parents=True, exist_ok=True)
-        readline.read_history_file(str(history))
-    except FileNotFoundError:
-        pass
-    except OSError:
-        pass
-
-    def save_history() -> None:
-        try:
-            readline.write_history_file(str(history))
-        except OSError:
-            pass
-
-    atexit.register(save_history)
-
-    try:
-        readline.set_history_length(1000)
-    except AttributeError:
-        pass
-
+def session_completions() -> set[str]:
     def completion_names(items):
         for item in items:
             if isinstance(item, str):
@@ -189,36 +154,13 @@ def setup_session_readline(command_names: tuple[str, ...]) -> None:
             elif isinstance(item, (tuple, list)) and item and isinstance(item[0], str):
                 yield item[0]
 
-    session_commands = command_names + SESSION_META_COMMANDS
-    completion_words = sorted(
-        set(session_commands)
-        | set(completion_names(REGISTRIES))
+    return (
+        set(completion_names(REGISTRIES))
         | set(completion_names(VAR_NAMES))
         | {tag for _, tag in VAR_NAMES}
         | set(VAR_GROUPS)
         | set(completion_names(VAR_SUBTREES))
     )
-
-    def completer(text: str, state: int) -> str | None:
-        line = readline.get_line_buffer()
-        begidx = readline.get_begidx()
-        stripped = line.lstrip()
-        if begidx == len(line) - len(stripped):
-            matches = [word + " " for word in session_commands
-                       if word.startswith(text)]
-        else:
-            matches = [word for word in completion_words
-                       if word.startswith(text)]
-        if state < len(matches):
-            return matches[state]
-        return None
-
-    try:
-        readline.set_completer(completer)
-        readline.set_completer_delims(" \t\n")
-        readline.parse_and_bind("tab: complete")
-    except (AttributeError, OSError):
-        pass
 
 
 def normalize_ota_key_hex(text: str, *, source: str) -> str:
@@ -247,6 +189,17 @@ def load_ota_key_hex(*, key_hex: str | None, key_file: str | None) -> str:
             data.decode("ascii"), source=f"--key-file {key_file}"
         )
     raise SystemExit("ota-key: pass a key, --key, --key-file, or --clear")
+
+
+def service_key_info(key_file: str) -> tuple[Path, str]:
+    """Fingerprint the raw X25519 public key used by BLE_TRUSTED_KEYS."""
+    from resmed_credentials import load_service_key
+
+    path, key = load_service_key(key_file)
+    from cryptography.hazmat.primitives import serialization
+
+    raw = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return path, hashlib.sha256(raw).hexdigest()
 
 
 def find_paired_device_key(creds: dict, target: str) -> str | None:
@@ -489,14 +442,9 @@ def cmd_settime(args: argparse.Namespace) -> int:
 
 def cmd_session(args: argparse.Namespace) -> int:
     """Interactive CLI using one persistent transport where possible."""
-    session_parser = build_parser()
-    command_names: tuple[str, ...] = ()
-    for action in session_parser._actions:
-        if isinstance(action, argparse._SubParsersAction):
-            command_names = tuple(action.choices)
-            break
-    setup_session_readline(command_names)
+    from as11_session import session_commands
 
+    session_parser = build_parser()
     t = build_transport(args)
     t.connect()
     try:
@@ -505,38 +453,8 @@ def cmd_session(args: argparse.Namespace) -> int:
             print("Enter any as11_config command; use `help [COMMAND]` for help.")
             print("Use `quit` or `exit` to leave.")
 
-        while True:
-            if sys.stdin.isatty():
-                try:
-                    line = input("as11> ")
-                except (EOFError, KeyboardInterrupt):
-                    print()
-                    break
-            else:
-                line = sys.stdin.readline()
-                if not line:
-                    break
-
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            try:
-                tokens = shlex.split(line)
-            except ValueError as exc:
-                eprint(f"parse error: {exc}")
-                continue
-            if not tokens:
-                continue
-
-            verb = tokens[0].lower()
-            if verb in {"quit", "exit", "q"}:
-                break
-            if verb == "help":
-                if len(tokens) == 1:
-                    session_parser.print_help()
-                    continue
-                tokens = tokens[1:] + ["--help"]
-
+        for tokens in session_commands(session_parser, "as11> ", history=session_history_path(),
+                                       completions=session_completions()):
             try:
                 command_args = session_parser.parse_args(
                     _normalize_cli_args(tokens)
@@ -1176,19 +1094,26 @@ def cmd_devices(args: argparse.Namespace) -> int:
     if action == "list":
         creds = load_all_credentials()
         if not creds:
-            print("No paired devices.")
+            print("No stored devices.")
             return 0
         print(f"{'address':<36}  {'family':<8}  {'alias':<16}  "
-              f"{'clientId':<12}  {'otaKey':<6}")
+              f"{'clientId':<12}  {'otaKey':<6}  serviceKey")
         print(f"{'-'*36:<36}  {'-'*8:<8}  {'-'*16:<16}  "
-              f"{'-'*12:<12}  {'-'*6:<6}")
+              f"{'-'*12:<12}  {'-'*6:<6}  {'-'*12}")
         for addr, data in sorted(creds.items()):
             family = credential_family(data)
             alias = data.get("alias", "") or ""
             cid = (data.get("clientId", "") or "")[:12]
             ota = "yes" if data.get("otaKey") else ""
+            service = ""
+            if "serviceKeyFile" in data:
+                try:
+                    _, digest = service_key_info(data["serviceKeyFile"])
+                    service = digest[:12]
+                except TransportError:
+                    service = "unavailable"
             print(f"{addr:<36}  {family:<8}  {alias:<16}  "
-                  f"{cid:<12}  {ota:<6}")
+                  f"{cid:<12}  {ota:<6}  {service}")
         return 0
 
     if action == "pair":
@@ -1294,6 +1219,36 @@ def cmd_devices(args: argparse.Namespace) -> int:
             raise SystemExit(f"unalias: no alias named {name!r}")
         save_all_credentials(creds)
         print(f"removed alias {name}")
+        return 0
+
+    if action == "service-key":
+        transport_kind, target = split_bluetooth_device_target(args.target)
+        if transport_kind != "ble":
+            raise SystemExit("service-key is only supported for Air11 BLE devices")
+        key = resolve_address(target, allow_uuid=True, expected_family="as11")
+        creds = load_all_credentials()
+        entry = creds.get(key, {})
+        if credential_family(entry) != "as11":
+            raise SystemExit("service-key is only supported for Air11 BLE devices")
+
+        path = args.key_file if args.key_file is not None else args.path
+        if args.clear and "serviceKeyFile" in entry:
+            del entry["serviceKeyFile"]
+            if not entry:
+                del creds[key]
+            save_all_credentials(creds)
+
+        if path is None and "serviceKeyFile" not in entry:
+            print(f"OpenFGBL service key for {target}: not configured")
+            return 0
+
+        filename, digest = service_key_info(path if path is not None else entry["serviceKeyFile"])
+        if path is not None:
+            entry["serviceKeyFile"] = str(filename)
+            creds[key] = entry
+            save_all_credentials(creds)
+        print(f"OpenFGBL service key for {target}: {filename}")
+        print(f"SHA-256 {digest}")
         return 0
 
     if action == "ota-key":
@@ -1685,7 +1640,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     dev = sub.add_parser(
         "devices", parents=[logging_common],
-        help="Bluetooth device management (scan/pair/list/alias/unalias)",
+        help="manage Bluetooth devices, aliases and keys",
     )
     dev_sub = dev.add_subparsers(dest="devices_action")
 
@@ -1694,7 +1649,7 @@ def build_parser() -> argparse.ArgumentParser:
     dev_scan.add_argument("--all", action="store_true",
                           help="show every BLE advertisement and its service UUIDs")
 
-    dev_sub.add_parser("list", help="list paired devices (default)")
+    dev_sub.add_parser("list", help="list stored devices (default)")
 
     dev_pair = dev_sub.add_parser(
         "pair", help="pair with AS11 BLE, Mini SPP, or Mini BLE"
@@ -1728,6 +1683,15 @@ def build_parser() -> argparse.ArgumentParser:
                          help="OTA key as a 32-byte binary file or hex text")
     dev_key.add_argument("--clear", action="store_true",
                          help="remove stored OTA key")
+
+    dev_service_key = dev_sub.add_parser(
+        "service-key", help="show, set or clear the OpenFGBL BLE client key path",
+    )
+    dev_service_key.add_argument("target", help="Air11 BLE MAC/UUID/existing alias")
+    key_source = dev_service_key.add_mutually_exclusive_group()
+    key_source.add_argument("path", nargs="?", metavar="PATH", help="X25519 private key in PEM format")
+    key_source.add_argument("--key-file", metavar="PATH", help="same as positional PATH")
+    key_source.add_argument("--clear", action="store_true", help="forget the path and keep the key file")
 
     dev_unalias = dev_sub.add_parser("unalias", help="remove an alias")
     dev_unalias.add_argument("name", help="alias to remove")

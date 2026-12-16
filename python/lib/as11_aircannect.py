@@ -337,27 +337,6 @@ class AirCannectTransport:
 class AirCannectServiceTransport(AirCannectTransport):
     """Complete AS11 service packets over AirCANnect's binary TCP mode."""
 
-    @staticmethod
-    def _packet_size_from_header(header: bytes) -> int:
-        from as11_service import MAX_RESPONSE_PACKET_SIZE, PACKET_MAGIC
-
-        if len(header) != 8:
-            raise FramingError(
-                f"AirCANnect service header has {len(header)} bytes; expected 8"
-            )
-        if header[0] != PACKET_MAGIC:
-            raise FramingError(
-                f"AirCANnect service response has bad magic 0x{header[0]:02X}"
-            )
-        payload_length = int.from_bytes(header[6:8], "little")
-        packet_size = 8 + payload_length + 2
-        if packet_size > MAX_RESPONSE_PACKET_SIZE:
-            raise FramingError(
-                f"AirCANnect service response declares {packet_size} bytes; "
-                f"limit is {MAX_RESPONSE_PACKET_SIZE}"
-            )
-        return packet_size
-
     def _read_exact(self, size: int, *, deadline: float) -> bytes:
         result = bytearray()
         while len(result) < size:
@@ -383,6 +362,8 @@ class AirCannectServiceTransport(AirCannectTransport):
         return bytes(result)
 
     def exchange_service_packet(self, packet: bytes, *, timeout: float) -> bytes:
+        from as11_service import SERVICE_HEADER_SIZE, response_packet_size
+
         deadline = time.monotonic() + timeout
         try:
             remaining = deadline - time.monotonic()
@@ -390,9 +371,9 @@ class AirCannectServiceTransport(AirCannectTransport):
                 raise TimeoutError("AirCANnect service request timed out")
             self.sock.settimeout(remaining)
             self.sock.sendall(packet)
-            header = self._read_exact(8, deadline=deadline)
-            packet_size = self._packet_size_from_header(header)
-            return header + self._read_exact(packet_size - 8, deadline=deadline)
+            header = self._read_exact(SERVICE_HEADER_SIZE, deadline=deadline)
+            packet_size = response_packet_size(header)
+            return header + self._read_exact(packet_size - len(header), deadline=deadline)
         except (FramingError, TimeoutError, TransportError):
             self.close()
             raise
