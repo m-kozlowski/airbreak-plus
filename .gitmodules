@@ -1,3 +1,6 @@
 [submodule "fgbl-service-core"]
 	path = patches/as11/fgbl-service-core
 	url = https://github.com/m-kozlowski/fgbl-service-core.git
+[submodule "openfgbl"]
+	path = openfgbl
+	url = https://github.com/m-kozlowski/openFGBL.git

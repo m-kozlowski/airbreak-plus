@@ -49,13 +49,41 @@ AS11_PAYLOAD_LAYOUT_TSVS := \
 	$(foreach v,$(AS11_FGBL_PAYLOAD_VERSIONS),$(BUILD)/as11_fgbl_payload_layout_$(v).tsv)
 
 FGBL_SERVICE_CORE ?= $(SRC)/as11/fgbl-service-core
+OPENFGBL_DIR ?= openfgbl
+OPENFGBL_CONFIG ?= $(wildcard openfgbl.config)
+OPENFGBL_SRC := $(patsubst ~/%,$(HOME)/%,$(OPENFGBL_DIR))
+OPENFGBL_BUILD := $(BUILD)/openfgbl
 
-# Only the default location is a submodule. An override is a local source tree.
-ifeq ($(origin FGBL_SERVICE_CORE),file)
-AS11_FGBL_CORE_PIN := $(shell git rev-parse --verify :./$(FGBL_SERVICE_CORE) 2>/dev/null)
-AS11_FGBL_CORE_HEAD := $(shell test -e $(FGBL_SERVICE_CORE)/.git && \
-    git -C $(FGBL_SERVICE_CORE) rev-parse HEAD || echo missing)
+# $(1): target suffix, $(2): checkout path variable. Only the default
+# location is a submodule. A local override belongs to the caller.
+define as11_submodule
+ifneq ($(filter update-$(1),$(MAKECMDGOALS)),)
+ifneq ($(MAKECMDGOALS),update-$(1))
+$$(error Run make update-$(1) separately)
 endif
+ifneq ($(origin $(2)),file)
+$$(error Unset $(2) before updating the submodule)
+endif
+endif
+
+ifeq ($(origin $(2)),file)
+$(2)_PIN := $$(shell git rev-parse --verify :./$$($(2)) 2>/dev/null)
+$(2)_HEAD := $$(shell test -e $$($(2))/.git && git -C $$($(2)) rev-parse HEAD || echo missing)
+ifneq ($$($(2)_PIN),$$($(2)_HEAD))
+$(2)_CHECKOUT := checkout-$(1)
+.PHONY: checkout-$(1)
+checkout-$(1):
+	@python3 python/lib/submodule.py checkout "$$($(2))" "$$($(2)_PIN)" $(2)
+endif
+
+.PHONY: update-$(1)
+update-$(1):
+	@python3 python/lib/submodule.py update "$$($(2))" "$$($(2)_PIN)" $(2)
+endif
+endef
+
+$(eval $(call as11_submodule,service-core,FGBL_SERVICE_CORE))
+$(eval $(call as11_submodule,openfgbl,OPENFGBL_DIR))
 
 # Link the shared service into the SRAM extension, including the size probe.
 AS11_FGBL_CORE := $(patsubst ~/%,$(HOME)/%,$(FGBL_SERVICE_CORE))
@@ -114,10 +142,11 @@ AS11_NOR_READER_CFLAGS := \
 
 # Changing the core checkout only invalidates objects that use its headers.
 AS11_PAYLOAD_FLAGS := $(sort $(filter AS11_PAYLOAD_CFLAGS_%,$(.VARIABLES)))
-AS11_SERVICE_FLAGS := AS11_FGBL_CORE_PIN AS11_PAYLOAD_CFLAGS_as11_fgbl_service_extension AS11_PAYLOAD_CFLAGS_as11_fgbl_lz4
+AS11_SERVICE_FLAGS := FGBL_SERVICE_CORE_PIN AS11_PAYLOAD_CFLAGS_as11_fgbl_service_extension AS11_PAYLOAD_CFLAGS_as11_fgbl_lz4
 $(eval $(call compiler_config,as11,CC AS AS11_CFLAGS $(filter-out $(AS11_SERVICE_FLAGS),$(AS11_PAYLOAD_FLAGS))))
 $(eval $(call compiler_config,as11-service,$(AS11_SERVICE_FLAGS)))
 $(eval $(call compiler_config,as11-nor,CC AS11_NOR_READER_CFLAGS))
+$(eval $(call compiler_config,openfgbl,OPENFGBL_DIR OPENFGBL_DIR_PIN CC OBJCOPY CROSS))
 
 # Probe sizes feed the code-cave allocator for each region and version.
 # $(1): default region, $(2): version, $(3): output stem, $(4): payload list
@@ -171,20 +200,6 @@ endef
 
 $(foreach v,$(AS11_PAYLOAD_VERSIONS),$(eval $(call AS11_VERSIONED_OBJECTS_template,$(v))))
 
-# Updating the gitlink and building against it must run in separate invocations.
-ifneq ($(filter update-service-core,$(MAKECMDGOALS)),)
-ifneq ($(MAKECMDGOALS),update-service-core)
-$(error Run make update-service-core separately)
-endif
-ifneq ($(origin FGBL_SERVICE_CORE),file)
-$(error Unset FGBL_SERVICE_CORE before updating the submodule)
-endif
-endif
-
-.PHONY: update-service-core
-update-service-core:
-	@python3 python/lib/service_core.py update "$(FGBL_SERVICE_CORE)" "$(AS11_FGBL_CORE_PIN)"
-
 # Common hard-float objects are independent of the native updater version.
 # GCC -MP covers headers. Also tolerate removing a previous source checkout.
 $(AS11_FGBL_MODULE_OBJECTS): $(BUILD)/as11_fgbl_core_%.o: $(AS11_FGBL_CORE)/src/%.c \
@@ -199,13 +214,9 @@ $(AS11_FGBL_SERVICE_OBJECTS): $(BUILD)/as11-service.flags
 
 # Make knows which sources a fresh checkout supplies. Rebuild all service
 # objects after a switch, even if a header was missing when Make started.
-ifneq ($(AS11_FGBL_CORE_PIN),$(AS11_FGBL_CORE_HEAD))
-.PHONY: checkout-service-core
-$(AS11_FGBL_CORE_SOURCES): | checkout-service-core
-$(AS11_FGBL_SERVICE_OBJECTS): checkout-service-core
-
-checkout-service-core:
-	@python3 python/lib/service_core.py checkout "$(FGBL_SERVICE_CORE)" "$(AS11_FGBL_CORE_PIN)"
+ifneq ($(FGBL_SERVICE_CORE_CHECKOUT),)
+$(AS11_FGBL_CORE_SOURCES): | $(FGBL_SERVICE_CORE_CHECKOUT)
+$(AS11_FGBL_SERVICE_OBJECTS): $(FGBL_SERVICE_CORE_CHECKOUT)
 endif
 
 # Probe links derive runtime addresses from storage mappings; final links use
@@ -280,6 +291,38 @@ as11:
 	@printf '\nFirmware image:\n  %s\n' '$(AS11_PATCHED)' | tee -a '$(MAKE_LOG)'
 
 as11-binaries: $(AS11_PAYLOAD_STAMPS) $(AS11_PAYLOAD_LAYOUT_TSVS)
+
+# Resolve caller paths before changing directory. OpenFGBL owns its core
+# revision unless the caller explicitly selects a local checkout.
+OPENFGBL_MAKE = $(MAKE) --no-print-directory $(if $(filter 1,$(V)),,-s) \
+	-C "$(OPENFGBL_SRC)" BUILD="$(abspath $(OPENFGBL_BUILD))" \
+	ARM_CC="$(CC)" ARM_OBJCOPY="$(OBJCOPY)" ARM_SIZE="$(CROSS)size"
+ifneq ($(origin FGBL_SERVICE_CORE),file)
+OPENFGBL_MAKE += FGBL_SERVICE_CORE="$(abspath $(AS11_FGBL_CORE))"
+endif
+ifneq ($(OPENFGBL_CONFIG),)
+OPENFGBL_MAKE += OPENFGBL_CONFIG="$(if $(filter /%,$(OPENFGBL_CONFIG)),,$(CURDIR)/)$(OPENFGBL_CONFIG)"
+endif
+
+.PHONY: as11-openfgbl as11-openfgbl-config openfgbl-force
+as11-openfgbl-config: $(OPENFGBL_DIR_CHECKOUT)
+	+$(OPENFGBL_MAKE) config
+
+as11-openfgbl: $(OPENFGBL_BUILD)/openfgbl-image.bin
+	@echo "OpenFGBL image: $<"
+
+# Let upstream check its inputs on every invocation. A source tree or
+# toolchain switch can leave all its inputs older than the last build.
+$(OPENFGBL_BUILD)/openfgbl-image.bin: openfgbl-force $(OPENFGBL_DIR_CHECKOUT) $(BUILD)/openfgbl.flags
+	@python3 -B -m python.lib.openfgbl_license "$(OPENFGBL_SRC)" "$(OPENFGBL_DIR_PIN)"
+	+$(OPENFGBL_MAKE) $(if $(filter-out openfgbl-force,$?),-W Makefile) all
+
+clean: clean-openfgbl
+.PHONY: clean-openfgbl
+clean-openfgbl:
+	@if test -d "$(OPENFGBL_BUILD)"; then \
+		$(RM) "$(OPENFGBL_BUILD)"/* && rmdir "$(OPENFGBL_BUILD)"; \
+	fi
 
 $(AS11_NOR_READER_ELF): $(AS11_NOR_READER_SRC) Makefile Makefile.as11 $(BUILD)/as11-nor.flags | $(BUILD)
 	$(CC) $(AS11_NOR_READER_CFLAGS) $(DEPFLAGS) \
