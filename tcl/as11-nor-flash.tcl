@@ -148,8 +148,12 @@ proc _config_spi5 {} {
 proc _prepare_hardware {} {
     variable AS11_NOR_DBGMCU_CR
     variable AS11_NOR_MPU_CTRL
+    variable AS11_NOR_XPSR
 
     halt
+    # OpenOCD renamed xPSR to xpsr after 0.12.0.
+    set AS11_NOR_XPSR [expr {[catch {get_reg {xPSR}}] ? "xpsr" : "xPSR"}]
+
     # Freeze IWDG1 while the core is halted between SRAM-reader chunks.
     _rmw $AS11_NOR_DBGMCU_CR 0 0x00000010
     # The reader executes from AXI SRAM. Disable any firmware MPU setup that
@@ -162,6 +166,16 @@ proc _prepare_hardware {} {
     echo "Air11 NOR SPI5 ready: SCK=PH6 MISO=PH7 MOSI=PF9 CS=PH5"
 }
 
+proc _read_binary {path} {
+    set fh [open $path rb]
+    try {
+        fconfigure $fh -translation binary
+        read $fh
+    } finally {
+        close $fh
+    }
+}
+
 proc _load_stub {} {
     variable AS11_NOR_STUB_ADDR
     variable AS11_NOR_STUB_BUFFER
@@ -172,12 +186,8 @@ proc _load_stub {} {
         error "SRAM reader stub not found: $AS11_NOR_STUB_PATH; run: make as11-nor-sram-reader"
     }
 
-    set fh [open $AS11_NOR_STUB_PATH r]
-    fconfigure $fh -translation binary
-    set data [read $fh]
-    close $fh
-
-    set stub_size [string length $data]
+    set data [_read_binary $AS11_NOR_STUB_PATH]
+    set stub_size [string bytelength $data]
     set stub_limit [expr {$AS11_NOR_STUB_BUFFER - $AS11_NOR_STUB_ADDR}]
     if {$stub_size <= 0 || $stub_size > $stub_limit} {
         error [format "invalid SRAM reader size: %d bytes, maximum %d" $stub_size $stub_limit]
@@ -196,83 +206,105 @@ proc _load_stub {} {
     load_image $AS11_NOR_STUB_PATH $AS11_NOR_STUB_ADDR bin
 }
 
-proc _set_reg {names value} {
-    foreach name $names {
-        if {![catch {reg $name $value}]} {
-            return
-        }
-    }
-    error "cannot set CPU register [join $names /]"
-}
-
-proc _read_reg {names} {
-    foreach name $names {
-        if {[catch {set text [capture "reg $name"]}]} {
-            continue
-        }
-        if {[regexp {0x[0-9A-Fa-f]+} $text value]} {
-            return [expr {$value}]
-        }
-    }
-    error "cannot read CPU register [join $names /]"
-}
-
-proc _prepare_stub_context {} {
-    variable AS11_NOR_STUB_STACK
-
-    # Start in Thread mode with an MSP-backed stack. This avoids carrying a
-    # Handler-mode IPSR into the blob when the firmware was halted in an ISR.
-    _set_reg {xPSR xpsr} 0x01000000
-    _set_reg {control CONTROL} 0
-    _set_reg {faultmask FAULTMASK} 0
-    _set_reg {basepri BASEPRI} 0
-    _set_reg {msp MSP} $AS11_NOR_STUB_STACK
-    _set_reg {psp PSP} $AS11_NOR_STUB_STACK
-    _set_reg {sp SP} $AS11_NOR_STUB_STACK
-    _set_reg {primask PRIMASK} 1
+proc _reader_pc {} {
+    return [dict get [get_reg -force {pc}] pc]
 }
 
 proc _run_stub {addr len} {
+    variable AS11_NOR_XPSR
     variable AS11_NOR_STUB_ADDR
     variable AS11_NOR_STUB_BUFFER
     variable AS11_NOR_STUB_BUFSIZE
     variable AS11_NOR_STUB_DONE_PC
+    variable AS11_NOR_STUB_STACK
 
     if {$len <= 0 || $len > $AS11_NOR_STUB_BUFSIZE} {
         error [format "stub read length out of range: %d, maximum %d" $len $AS11_NOR_STUB_BUFSIZE]
     }
 
-    _prepare_stub_context
-    reg r0 $addr
-    reg r1 $len
-    reg r2 $AS11_NOR_STUB_BUFFER
+    # Start in Thread mode with an MSP-backed stack. This avoids carrying a
+    # Handler-mode IPSR into the blob when the firmware was halted in an ISR.
+    set_reg [list $AS11_NOR_XPSR 0x01000000 control 0 faultmask 0 basepri 0 \
+        msp $AS11_NOR_STUB_STACK psp $AS11_NOR_STUB_STACK sp $AS11_NOR_STUB_STACK \
+        primask 1 r0 $addr r1 $len r2 $AS11_NOR_STUB_BUFFER]
     resume [expr {$AS11_NOR_STUB_ADDR | 1}]
     wait_halt 10000
 
-    set pc [_read_reg {pc PC}]
+    set pc [_reader_pc]
     if {$pc != $AS11_NOR_STUB_DONE_PC && $pc != [expr {$AS11_NOR_STUB_DONE_PC + 2}]} {
         error [format "SRAM reader stopped unexpectedly at pc=0x%08X, expected BKPT at 0x%08X" $pc $AS11_NOR_STUB_DONE_PC]
     }
+    return $pc
 }
 
-proc dump {outfile} {
-    variable AS11_NOR_SIZE
-    variable AS11_NOR_STUB_BUFFER
-    variable AS11_NOR_STUB_BUFSIZE
+proc _with_detail {message detail} {
+    set detail [string trim $detail]
+    if {$detail ne ""} {append message ": $detail"}
+    return $message
+}
 
-    if {$outfile eq ""} {
-        error "output filename must not be empty"
+proc _read_sram {chunk len pc} {
+    variable AS11_NOR_STUB_BUFFER
+
+    set attempts 3
+    for {set attempt 1} {$attempt <= $attempts} {incr attempt} {
+        set context "$chunk (attempt $attempt/$attempts)"
+        if {$attempt > 1} {
+            # Let OpenOCD poll and reconnect. Only reuse the buffer if the
+            # reader is still halted at the same breakpoint.
+            echo "$failure. Retrying in 1 s..."
+            sleep 1000
+            if {[catch {
+                set target [target current]
+                $target arp_poll
+                set state [$target curstate]
+                if {$state eq "halted"} {set current [_reader_pc]}
+            } detail]} {
+                set failure [_with_detail "$context: target check failed" $detail]
+                continue
+            }
+            if {$state ne "halted"} {
+                error "$context: target is $state, expected halted"
+            }
+            if {$current != $pc} {
+                error [format "%s: reader PC changed from 0x%08X to 0x%08X" $context $pc $current]
+            }
+        }
+
+        set tmp [file tempfile]
+        try {
+            if {[catch {dump_image $tmp $AS11_NOR_STUB_BUFFER $len} detail]} {
+                set failure [_with_detail "$context: dump_image failed" $detail]
+                continue
+            }
+            return [_read_binary $tmp]
+        } finally {
+            file delete $tmp
+        }
+    }
+    error $failure
+}
+
+proc _read_chunk {addr len} {
+    set chunk [format "NOR chunk at 0x%06X" $addr]
+    if {[catch {_run_stub $addr $len} pc]} {
+        error [_with_detail "$chunk: SRAM reader failed" $pc]
     }
 
-    set tmp [format "%s.chunk" $outfile]
-    set output ""
-    set t0 [clock milliseconds]
+    set data [_read_sram $chunk $len $pc]
+    set size [string bytelength $data]
+    if {$size != $len} {
+        error [format "%s: got %d bytes, expected %d" $chunk $size $len]
+    }
+    return $data
+}
 
-    set failed [catch {
-        _prepare_hardware
-        _load_stub
+proc _write_dump {outfile t0} {
+    variable AS11_NOR_SIZE
+    variable AS11_NOR_STUB_BUFSIZE
 
-        set output [open $outfile w]
+    set output [open $outfile wb]
+    try {
         fconfigure $output -translation binary
         echo [format "Dumping Air11 NOR: %d bytes to %s (%d-byte SRAM chunks)" $AS11_NOR_SIZE $outfile $AS11_NOR_STUB_BUFSIZE]
 
@@ -283,17 +315,12 @@ proc dump {outfile} {
                 set len [expr {$AS11_NOR_SIZE - $addr}]
             }
 
-            _run_stub $addr $len
-            dump_image $tmp $AS11_NOR_STUB_BUFFER $len
-
-            set chunk [open $tmp r]
-            fconfigure $chunk -translation binary
-            puts -nonewline $output [read $chunk]
-            close $chunk
-            file delete $tmp
+            puts -nonewline $output [_read_chunk $addr $len]
+            # Jim Tcl can silently discard a buffered write error on close.
+            flush $output
 
             set done [expr {$addr + $len}]
-            if {$addr == 0 || $done >= $next_report || $done >= $AS11_NOR_SIZE} {
+            if {$done < $AS11_NOR_SIZE && ($addr == 0 || $done >= $next_report)} {
                 set pct [expr {100.0 * $done / $AS11_NOR_SIZE}]
                 set elapsed [expr {([clock milliseconds] - $t0) / 1000.0}]
                 echo [format "  0x%06X / 0x%06X  %5.1f%%  %.0fs" $done $AS11_NOR_SIZE $pct $elapsed]
@@ -302,12 +329,32 @@ proc dump {outfile} {
                 }
             }
         }
-    } failure]
-
-    if {$output ne ""} {
-        catch {close $output}
+    } finally {
+        close $output
     }
-    catch {file delete $tmp}
+
+    set size [file size $outfile]
+    if {$size != $AS11_NOR_SIZE} {
+        error [format "NOR dump %s: got %d bytes, expected %d" $outfile $size $AS11_NOR_SIZE]
+    }
+}
+
+proc dump {outfile} {
+    variable AS11_NOR_SIZE
+
+    if {$outfile eq ""} {
+        error "output filename must not be empty"
+    }
+
+    set t0 [clock milliseconds]
+    set failed [catch {
+        set operation "NOR hardware setup"
+        _prepare_hardware
+        set operation "Loading SRAM reader"
+        _load_stub
+        set operation "Writing NOR dump to $outfile"
+        _write_dump $outfile $t0
+    } failure]
 
     # AXI SRAM now contains the reader and NOR data. Never resume the saved
     # firmware context; restart the device from reset on every exit path.
@@ -315,13 +362,14 @@ proc dump {outfile} {
     set reset_failed [catch {reset run} reset_failure]
 
     if {$failed} {
+        if {[string trim $failure] eq ""} {set failure "$operation failed"}
         if {$reset_failed} {
-            error "$failure; target reset also failed: $reset_failure"
+            error [_with_detail "$failure; target reset also failed" $reset_failure]
         }
         error $failure
     }
     if {$reset_failed} {
-        error "NOR dump completed, but target reset failed: $reset_failure"
+        error [_with_detail "NOR dump completed, but target reset failed" $reset_failure]
     }
 
     set elapsed [expr {([clock milliseconds] - $t0) / 1000.0}]
