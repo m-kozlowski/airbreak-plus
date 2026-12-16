@@ -47,6 +47,32 @@ For an unattended build, review `openfgbl/LICENSE` or the `LICENSE` file
 in `OPENFGBL_DIR` if you use a local checkout. Pass its SHA-256 digest
 as `OPENFGBL_ACCEPT_LICENSE=<sha256>` to accept it for that build only.
 
+## Full firmware image
+
+Build a 2 MiB image with OpenFGBL and a byte-for-byte copy of CONF and
+APPL from your [firmware backup](openocd.md#dump-the-firmware).
+
+Make reads `as11.bin` from the repository root, or `as11-apcx.bin` if
+`as11.bin` is missing. To use another 2 MiB dump or 1920 KiB APCX backup,
+pass `AS11_FIRMWARE=PATH`. Make shows the selected file in the console
+and `make.log`.
+
+```bash
+make as11-openfgbl-full
+```
+
+Make saves the image as `build/as11-openfgbl-full.bin`. To also apply
+[Airbreak patches](patching.md), run the following command. Make saves
+the patched image as `build/as11-patched.bin`.
+
+```bash
+make as11 OPENFGBL=1
+```
+
+Before flashing, [check the installed bootloader][bootloader].
+OpenOCD does not replace a protected bootloader, so a full image does
+not install OpenFGBL on that device.
+
 ## Distribution
 
 When supplying an OpenFGBL binary, give the recipient the Project Notice
@@ -62,5 +88,6 @@ See sections 2-4 for modified builds, paid installation and firmware sales.
 [settings]: https://github.com/m-kozlowski/openFGBL/blob/v0.12.0/README.md#build-configuration
 [ble]: https://github.com/m-kozlowski/openFGBL/blob/v0.12.0/README.md#trusted-ble-clients
 [service-key]: ../../tools/as11_config.md#devices
+[bootloader]: flashing.md#check-the-installed-bootloader
 [license]: https://github.com/m-kozlowski/openFGBL/blob/v0.12.0/LICENSE
 [third-party]: https://github.com/m-kozlowski/openFGBL/blob/v0.12.0/third_party/README.md

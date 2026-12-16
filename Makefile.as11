@@ -53,6 +53,7 @@ OPENFGBL_DIR ?= openfgbl
 OPENFGBL_CONFIG ?= $(wildcard openfgbl.config)
 OPENFGBL_SRC := $(patsubst ~/%,$(HOME)/%,$(OPENFGBL_DIR))
 OPENFGBL_BUILD := $(BUILD)/openfgbl
+OPENFGBL_FULL := $(BUILD)/as11-openfgbl-full.bin
 
 # $(1): target suffix, $(2): checkout path variable. Only the default
 # location is a submodule. A local override belongs to the caller.
@@ -277,8 +278,15 @@ $(foreach p,$(AS11_PAYLOAD_NAMES),$(eval $(call AS11_PAYLOAD_STAMP_template,$(p)
 
 .PHONY: as11 as11-binaries as11-nor-sram-reader
 
+ifeq ($(OPENFGBL),1)
+as11: as11-openfgbl-full
+AS11_IMAGE_ARGS := AS11_FIRMWARE='$(OPENFGBL_FULL)'
+endif
+
 as11:
+ifneq ($(OPENFGBL),1)
 	@: > '$(MAKE_LOG)'
+endif
 	@if $(MAKE) --no-print-directory -q $(AS11_PAYLOAD_STAMPS) $(AS11_PAYLOAD_LAYOUT_TSVS); then \
 		:; \
 	else \
@@ -287,7 +295,7 @@ as11:
 		printf 'Building payloads\n'; \
 		$(MAKE) --no-print-directory as11-binaries; \
 	fi
-	$(MAKE) --no-print-directory $(AS11_PATCHED)
+	$(MAKE) --no-print-directory $(AS11_PATCHED) $(AS11_IMAGE_ARGS)
 	@printf '\nFirmware image:\n  %s\n' '$(AS11_PATCHED)' | tee -a '$(MAKE_LOG)'
 
 as11-binaries: $(AS11_PAYLOAD_STAMPS) $(AS11_PAYLOAD_LAYOUT_TSVS)
@@ -304,12 +312,35 @@ ifneq ($(OPENFGBL_CONFIG),)
 OPENFGBL_MAKE += OPENFGBL_CONFIG="$(if $(filter /%,$(OPENFGBL_CONFIG)),,$(CURDIR)/)$(OPENFGBL_CONFIG)"
 endif
 
-.PHONY: as11-openfgbl as11-openfgbl-config openfgbl-force
+.PHONY: as11-openfgbl as11-openfgbl-config as11-openfgbl-full openfgbl-force
 as11-openfgbl-config: $(OPENFGBL_DIR_CHECKOUT)
 	+$(OPENFGBL_MAKE) config
 
 as11-openfgbl: $(OPENFGBL_BUILD)/openfgbl-image.bin
 	@echo "OpenFGBL image: $<"
+
+# The selected dump may be older than the last build. Compare the composed
+# image so a change of input is picked up without repatching identical bytes.
+as11-openfgbl-full: $(OPENFGBL_BUILD)/openfgbl-image.bin
+	@set -e; \
+	input='$(AS11_FIRMWARE)'; \
+	if [ '$(origin AS11_FIRMWARE)' = file ] && [ ! -e "$$input" ] && [ -f as11-apcx.bin ]; then \
+		input=as11-apcx.bin; \
+		message="as11.bin not found, using $$input"; \
+	else \
+		message="Using $$input for CONF and APPL"; \
+	fi; \
+	for output in '$(OPENFGBL_FULL)' '$(MAKE_LOG)' $(if $(filter 1,$(OPENFGBL)),'$(AS11_PATCHED)'); do \
+		if [ "$$input" -ef "$$output" ]; then \
+			echo "Refusing to overwrite firmware input: $$input" >&2; exit 1; \
+		fi; \
+	done; \
+	printf '%s\n' "$$message" | tee '$(MAKE_LOG)'; \
+	tmp=$$(mktemp '$(OPENFGBL_FULL).XXXXXX'); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	python3 python/resmed_image.py compose "$$tmp" --fgbl '$<' --conf "$$input" --appl "$$input" >/dev/null; \
+	if ! cmp -s "$$tmp" '$(OPENFGBL_FULL)'; then mv "$$tmp" '$(OPENFGBL_FULL)'; fi
+	@printf 'OpenFGBL full image: %s\n' '$(OPENFGBL_FULL)' | tee -a '$(MAKE_LOG)'
 
 # Let upstream check its inputs on every invocation. A source tree or
 # toolchain switch can leave all its inputs older than the last build.

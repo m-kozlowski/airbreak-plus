@@ -53,6 +53,9 @@ make as11 AS11_FIRMWARE=/path/to/original.bin \
     AS11_PATCHED=build/my-as11-patched.bin
 ```
 
+To build a full image with [OpenFGBL](openfgbl.md#full-firmware-image)
+and patch it in one step, use `make as11 OPENFGBL=1`.
+
 ## What Each Patch Does
 
 ### Therapy Unlocks
