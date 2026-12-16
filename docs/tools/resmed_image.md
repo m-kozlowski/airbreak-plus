@@ -49,7 +49,7 @@ Supported layouts:
 | Platform | Full image | Blocks | Bootloader layout |
 |----------|------------|--------|-------------------|
 | Air 10 | 1 MiB | `BLX`, `CCX`, `CDX` | `SX577-0200`, `SX585-0200` |
-| Air11 | 2 MiB | `FGBL`, `CONF`, `APPL` | `1.1.0.736edbdfd`, `2.1.0.8046cc2bd` |
+| Air11 | 2 MiB | `FGBL`, `CONF`, `APPL` | `1.1.0.736edbdfd`, `2.1.0.8046cc2bd`, `OpenFGBL x.y.z` |
 
 Air11 `info` and `extract` also accept raw 1920 KiB APCX (CONF and APPL).
 In a full dump, eight zero bytes at the start of flash or an entire FGBL
@@ -69,9 +69,14 @@ CONF or APPL, `info` reports a result for each known public key fingerprint
 (SKF). Look for `ok` under the same SKF on both CONF and APPL. Only the CRC
 determines the exit status when FGBL is unavailable.
 
+When the input contains OpenFGBL, `Policy` shows the policy byte in hex
+and each [build flag][policy] as `0` (off) or `1` (on).
+
 ```sh
 resmed_image.py info firmware.bin
 ```
+
+[policy]: https://github.com/m-kozlowski/openFGBL/blob/v0.12.0/README.md#build-configuration
 
 ### extract
 
@@ -160,11 +165,16 @@ For Air11 `compose` and `replace`, CONF and APPL may come from raw APCX or
 from a full image with a different bootloader ID. The output bootloader
 determines which checks these blocks must pass.
 
-Air11 FGBL 1.1.0 uses CRC16 for all three blocks. With FGBL 2.1.0,
-all three signatures must verify with the public key identified by the
-output FGBL. CONF and APPL also require CRC16. An unknown public key or
-missing Python `cryptography` package counts as a failure for required
-signatures. Optional checks are reported as `not checked` in that case.
+With Air11 FGBL 1.1.0 or OpenFGBL, `resmed_image.py` checks CRC16 on all
+three blocks. If the OpenFGBL policy sets `REQUIRE_APCX_SIGNATURES`, CONF
+and APPL must each have a signature that verifies with at least one public
+key in `keys/fgbl/`. The two signatures can verify with different keys.
+
+With FGBL 2.1.0, all three signatures must verify with the public key
+identified by FGBL. CONF and APPL also require CRC16.
+
+If the required public key or the Python `cryptography` package is missing,
+required signature checks fail and optional checks report `not checked`.
 
 ## Output
 
@@ -194,4 +204,5 @@ resmed_image.py info output.bin
 
 [resmed_flash](resmed_flash.md), [as11_flash](as11_flash.md),
 [Air 10 serial dump guide](../guide/serial_dump.md),
-[Air11 service dump guide](../guide/as11/service_dump.md).
+[Air11 service dump guide](../guide/as11/service_dump.md),
+[OpenFGBL guide](../guide/as11/openfgbl.md).

@@ -12,6 +12,7 @@ from lib.as11_firmware import (
     AS11_APCX_SIZE, AS11_BLOCK_NAMES, AS11_FULL_IMAGE_SIZE, AS11_IMAGE_SIZES,
     Air11Verifier, as11_integrity_error, as11_layout_for_image, as11_standalone_block,
 )
+from lib.as11_openfgbl import OpenFgblPolicy
 from lib.firmware_io import ImageError, block_crc, read_ascii_id, read_file
 
 
@@ -199,6 +200,14 @@ def write_output(path, data):
         raise ImageError(f"cannot write {path}: {exc}") from exc
 
 
+def print_openfgbl_policy(policy):
+    if policy is None:
+        return
+    print(f"Policy: 0x{policy:02X}")
+    for flag in OpenFgblPolicy:
+        print(f"  {flag.name:<25} {int(flag in policy)}")
+
+
 def info_as11(path, data):
     boot_id, layout = as11_layout_for_image(data)
     print(f"Image: {path}")
@@ -206,6 +215,7 @@ def info_as11(path, data):
     print("Type:  Air11 APCX" if len(data) == AS11_APCX_SIZE else "Type:  Air11")
     print(f"Boot:  {boot_id or 'unavailable'}")
     verifier = Air11Verifier(boot_id, fgbl=data)
+    print_openfgbl_policy(verifier.policy)
     valid_image = True
     for name, (offset, size) in layout.items():
         result = verifier.check(name, extract_from_full(data, layout, name))
@@ -248,7 +258,9 @@ def cmd_info(args):
         print(f"Type:  Air11 {name}")
         if boot_id:
             print(f"Boot:  {boot_id}")
-        result = Air11Verifier(boot_id, fgbl=data, layout=layout).check(name, data)
+        verifier = Air11Verifier(boot_id, fgbl=data, layout=layout)
+        print_openfgbl_policy(verifier.policy)
+        result = verifier.check(name, data)
         print(result)
         return 1 if as11_integrity_error(name, result) else 0
 

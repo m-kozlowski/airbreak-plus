@@ -283,10 +283,14 @@ class Air11Verifier:
         self.key_errors = []
         if boot_id and self.boot is None:
             raise ImageError(f"unsupported Air11 bootloader ID {boot_id!r}")
-        self.require_apcx = self.boot is OPENFGBL and (
-            apcx_key_digests is not None or
-            (fgbl is not None and bool(openfgbl_policy(fgbl) & OpenFgblPolicy.REQUIRE_APCX_SIGNATURES))
-        )
+        self.policy = None
+        self.require_apcx = False
+        if self.boot is OPENFGBL:
+            if apcx_key_digests is not None:
+                self.require_apcx = True
+            elif fgbl is not None:
+                self.policy = openfgbl_policy(fgbl)
+                self.require_apcx = bool(self.policy & OpenFgblPolicy.REQUIRE_APCX_SIGNATURES)
         try:
             self._load_keys(fgbl, skf, apcx_key_digests)
         except (ImageError, OSError) as exc:
