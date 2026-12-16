@@ -60,12 +60,17 @@ def layout_for_image(data):
     return bid, AIR10_LAYOUTS[bid]
 
 
-def require_valid_crc(name, block, path):
+def integrity_failure(path, message, *, warn_only):
+    if not warn_only:
+        raise ImageError(f"{path}: {message}")
+    print(f"Warning: {path}: {message}", file=sys.stderr)
+
+
+def check_air10_crc(name, block, path, *, warn_only):
     stored, computed, valid = block_crc(block)
     if not valid:
-        raise ImageError(
-            f"{path}: {name} CRC mismatch: stored=0x{stored:04X}, "
-            f"computed=0x{computed:04X}")
+        message = f"{name} CRC mismatch: stored=0x{stored:04X}, computed=0x{computed:04X}"
+        integrity_failure(path, message, warn_only=warn_only)
 
 
 def cdx_sid(block):
@@ -102,8 +107,6 @@ def load_block_source(path, name, target_bid, target_layout):
         if len(data) != expected_size:
             raise ImageError(
                 f"{path}: {name} must be {expected_size} bytes, got {len(data)}")
-
-    require_valid_crc(name, data, path)
 
     if name == "BLX":
         bid = image_bid(data)
@@ -150,7 +153,7 @@ def load_as11_block_source(path, data, name):
     return BlockSource(data, path, bid, True, layout[name][0])
 
 
-def compose_as11_image(paths, *, base_path=None, base_data=None):
+def compose_as11_image(paths, *, base_path=None, base_data=None, force=False):
     files = {}
     if base_path is not None:
         files[Path(base_path)] = base_data
@@ -176,7 +179,7 @@ def compose_as11_image(paths, *, base_path=None, base_data=None):
             raise ImageError(f"{source.path}: {name} layout differs from FGBL {boot_id}")
         result = verifier.check(name, source.data)
         if error := as11_integrity_error(name, result):
-            raise ImageError(f"{source.path}: {error}")
+            integrity_failure(source.path, error, warn_only=force)
         image[offset:offset + size] = source.data
     return bytes(image), sources
 
@@ -294,9 +297,12 @@ def cmd_extract(args):
                 continue
             block = extract_from_full(data, layout, name)
             result = verifier.check(name, block)
-            if error := as11_integrity_error(name, result):
-                raise ImageError(f"{args.image}: {error}")
-            print(f"{name}: {result}")
+            if result.signatures and not any(result.signatures.values()):
+                integrity_failure(args.image, f"{name}: {result}", warn_only=True)
+            elif error := as11_integrity_error(name, result):
+                integrity_failure(args.image, error, warn_only=True)
+            else:
+                print(f"{name}: {result}")
             blocks[name] = block
         for name, block in blocks.items():
             path = as11_outputs[name]
@@ -314,22 +320,23 @@ def cmd_extract(args):
         if not path:
             continue
         block = extract_from_full(data, layout, name)
-        require_valid_crc(name, block, args.image)
+        check_air10_crc(name, block, args.image, warn_only=True)
         write_output(path, block)
         print(f"Wrote {name} from {bid}: {path} ({len(block)} bytes)")
     return 0
 
 
-def compose_image(bid, layout, paths):
+def compose_image(bid, layout, paths, *, force=False):
     sources = {
         name: load_block_source(paths[name], name, bid, layout)
         for name in AIR10_BLOCK_NAMES
     }
     sid = validate_source_versions(sources)
     image = bytearray(b"\xFF" * AIR10_FULL_IMAGE_SIZE)
-    for name in AIR10_BLOCK_NAMES:
+    for name, source in sources.items():
+        check_air10_crc(name, source.data, source.path, warn_only=force)
         offset, size = layout[name]
-        image[offset:offset + size] = sources[name].data
+        image[offset:offset + size] = source.data
     return bytes(image), sources, sid
 
 
@@ -355,7 +362,7 @@ def cmd_compose(args):
         if missing:
             raise ImageError(f"Air11 compose requires {', '.join(missing)}")
 
-        image, sources = compose_as11_image(as11_paths)
+        image, sources = compose_as11_image(as11_paths, force=args.force)
         write_output(args.output, image)
         report_as11_output(args.output, sources)
         return 0
@@ -372,7 +379,7 @@ def cmd_compose(args):
         layout = AIR10_LAYOUTS.get(bid)
         if not layout:
             raise ImageError(f"{args.blx}: unsupported BLX ID {bid!r}")
-    image, sources, sid = compose_image(bid, layout, air10_paths)
+    image, sources, sid = compose_image(bid, layout, air10_paths, force=args.force)
     write_output(args.output, image)
     report_output(args.output, bid, sid, sources)
     return 0
@@ -393,7 +400,7 @@ def cmd_replace(args):
         if not any(as11_replacements.values()):
             raise ImageError(
                 "Air11 replace requires at least one of --fgbl, --conf, or --appl")
-        image, sources = compose_as11_image(as11_replacements, base_path=args.image, base_data=base_data)
+        image, sources = compose_as11_image(as11_replacements, base_path=args.image, base_data=base_data, force=args.force)
         write_output(args.output, image)
         report_as11_output(args.output, sources)
         return 0
@@ -407,7 +414,7 @@ def cmd_replace(args):
     for name, path in air10_replacements.items():
         if path:
             paths[name] = path
-    image, sources, sid = compose_image(bid, layout, paths)
+    image, sources, sid = compose_image(bid, layout, paths, force=args.force)
     write_output(args.output, image)
     report_output(args.output, bid, sid, sources)
     return 0
@@ -432,26 +439,21 @@ def build_parser():
     p.add_argument("--appl", metavar="PATH", help="write APPL to PATH")
     p.set_defaults(func=cmd_extract)
 
-    p = sub.add_parser("compose", help="compose a full image from three block sources")
-    p.add_argument("output")
-    p.add_argument("--blx", help="BLX block or full image supplying BLX")
-    p.add_argument("--ccx", help="CCX block or full image supplying CCX")
-    p.add_argument("--cdx", help="CDX block or full image supplying CDX")
-    p.add_argument("--fgbl", help="FGBL block or full image supplying FGBL")
-    p.add_argument("--conf", help="CONF block, full image or APCX supplying CONF")
-    p.add_argument("--appl", help="APPL block, full image or APCX supplying APPL")
-    p.set_defaults(func=cmd_compose)
+    compose = sub.add_parser("compose", help="compose a full image from three block sources")
+    compose.set_defaults(func=cmd_compose)
+    replace = sub.add_parser("replace", help="replace selected blocks in a full image")
+    replace.add_argument("image", help="base full image")
+    replace.set_defaults(func=cmd_replace)
 
-    p = sub.add_parser("replace", help="replace selected blocks in a full image")
-    p.add_argument("image", help="base full image")
-    p.add_argument("output")
-    p.add_argument("--blx", help="BLX block or full image supplying BLX")
-    p.add_argument("--ccx", help="CCX block or full image supplying CCX")
-    p.add_argument("--cdx", help="CDX block or full image supplying CDX")
-    p.add_argument("--fgbl", help="FGBL block or full image supplying FGBL")
-    p.add_argument("--conf", help="CONF block, full image or APCX supplying CONF")
-    p.add_argument("--appl", help="APPL block, full image or APCX supplying APPL")
-    p.set_defaults(func=cmd_replace)
+    for p in (compose, replace):
+        p.add_argument("output")
+        p.add_argument("--blx", help="BLX block or full image supplying BLX")
+        p.add_argument("--ccx", help="CCX block or full image supplying CCX")
+        p.add_argument("--cdx", help="CDX block or full image supplying CDX")
+        p.add_argument("--fgbl", help="FGBL block or full image supplying FGBL")
+        p.add_argument("--conf", help="CONF block, full image or APCX supplying CONF")
+        p.add_argument("--appl", help="APPL block, full image or APCX supplying APPL")
+        p.add_argument("--force", action="store_true", help="treat CRC and signature failures as warnings")
     return parser
 
 

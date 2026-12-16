@@ -26,8 +26,8 @@
 ```text
 resmed_image.py info IMAGE
 resmed_image.py extract IMAGE BLOCK_OPTIONS
-resmed_image.py replace IMAGE OUTPUT BLOCK_OPTIONS
-resmed_image.py compose OUTPUT BLOCK_OPTIONS
+resmed_image.py replace IMAGE OUTPUT BLOCK_OPTIONS [--force]
+resmed_image.py compose OUTPUT BLOCK_OPTIONS [--force]
 ```
 
 ## Description
@@ -98,7 +98,7 @@ resmed_image.py extract air11.bin --fgbl bootloader.bin \
 ### replace
 
 ```text
-replace IMAGE OUTPUT BLOCK_OPTIONS
+replace IMAGE OUTPUT BLOCK_OPTIONS [--force]
 ```
 
 Copy complete `IMAGE` to `OUTPUT` with the selected blocks replaced.
@@ -119,7 +119,7 @@ resmed_image.py replace air11.bin output.bin --conf configuration.bin
 ### compose
 
 ```text
-compose OUTPUT BLOCK_OPTIONS
+compose OUTPUT BLOCK_OPTIONS [--force]
 ```
 
 Assemble all three blocks for one platform into `OUTPUT`.
@@ -141,7 +141,10 @@ resmed_image.py compose air11.bin \
 
 ## Options
 
-`-h`, `--help` shows global or command-specific help.
+| Option | Commands | Effect |
+|--------|----------|--------|
+| `--force` | `compose`, `replace` | Treat CRC and signature failures as warnings and copy the blocks unchanged. |
+| `-h`, `--help` | All | Show global or command-specific help. |
 
 ## Validation
 
@@ -149,7 +152,7 @@ Block operations require:
 
 - supported bootloader IDs matching the selected layout
 - block sizes matching that layout
-- valid CRCs and signatures where required
+- valid CRCs and required signatures for `compose` and `replace` unless `--force` is used
 - a CDX for the selected platform family
 - matching software versions when CCX and CDX come from full images
 
@@ -159,22 +162,22 @@ determines which checks these blocks must pass.
 
 Air11 FGBL 1.1.0 uses CRC16 for all three blocks. With FGBL 2.1.0,
 all three signatures must verify with the public key identified by the
-output FGBL. An unknown key stops the operation. CONF and APPL also require
-CRC16. Without Python `cryptography`, optional RSA-PSS/SHA-256 checks are
-reported as `not checked` and required checks stop the operation.
+output FGBL. CONF and APPL also require CRC16. An unknown public key or
+missing Python `cryptography` package counts as a failure for required
+signatures. Optional checks are reported as `not checked` in that case.
 
 ## Output
 
 `info` prints image identity and block integrity results. Other commands write binary
 files to the supplied paths and print operation summaries. Existing output files
-are replaced automatically. Errors go to stderr.
+are replaced automatically. Warnings and errors go to stderr.
 
 ## Exit Status
 
 | Status | Meaning |
 |--------|---------|
 | `0` | Successful operation; all required checks passed for `info` |
-| `1` | Invalid image, integrity check failure, or file error |
+| `1` | Invalid image, failed mandatory check, or file error |
 | `2` | Invalid command-line syntax |
 
 ## Examples
