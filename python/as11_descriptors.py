@@ -703,6 +703,7 @@ LONG_NAME_SEARCH_BASE = APPX_BASE
 
 BOOT_VERSION_OFFSETS = (0x4000, 0x6B04)
 BOOT_VERSION_SIZE = 0x20
+OPENFGBL_MANIFEST_OFF = 0x4024
 CONF_GIT_OFF = CONF_BASE + 0x68
 CONF_GIT_SIZE = 0x0A
 CONF_VID_OFF = CONF_BASE + 0x0C
@@ -3033,6 +3034,31 @@ class AS11Firmware:
             last = (match.group(1), None)
         return last if last is not None else (None, None)
 
+    def bootloader_record(self, platform_id):
+        # OpenFGBL also carries a stock compatibility ID at 0x4000.
+        offset = OPENFGBL_MANIFEST_OFF
+        if self._file_range_ok(offset, 12) and self.data.startswith(b"OpenFGBL", offset):
+            version = ".".join(map(str, self.data[offset + 8:offset + 11]))
+            identifier = "OpenFGBL " + version
+            if len(identifier) > 16:  # CAN INFO build ID
+                return None
+        else:
+            for offset in BOOT_VERSION_OFFSETS:
+                if not self._file_range_ok(offset, BOOT_VERSION_SIZE):
+                    continue
+                version = self.ascii_version_field(offset, BOOT_VERSION_SIZE)
+                if re.fullmatch(r"\d+\.\d+\.\d+\.[0-9a-f]{7,40}", version):
+                    identifier = "SW%03d01.00.%s" % (platform_id, version)
+                    break
+            else:
+                return None
+        return {
+            "kind": "bootloader",
+            "version": version,
+            "identifier": identifier,
+            "offset": offset,
+        }
+
     def version_records(self):
         data_version = self.data_version
         platform_id = self.u32(CONF_BASE + 4)
@@ -3054,19 +3080,9 @@ class AS11Firmware:
                 "git": git,
             },
         ]
-        for offset in BOOT_VERSION_OFFSETS:
-            if not self._file_range_ok(offset, BOOT_VERSION_SIZE):
-                continue
-            boot_version = self.ascii_version_field(offset, BOOT_VERSION_SIZE)
-            if not re.fullmatch(r"\d+\.\d+\.\d+\.[0-9a-f]{7,40}", boot_version):
-                continue
-            records.append({
-                "kind": "bootloader",
-                "version": boot_version,
-                "identifier": "SW%03d01.00.%s" % (platform_id, boot_version),
-                "offset": offset,
-            })
-            break
+        bootloader = self.bootloader_record(platform_id)
+        if bootloader is not None:
+            records.append(bootloader)
         if appx_version:
             rec = {
                 "kind": "appx",
