@@ -337,32 +337,25 @@ STR_SUPERSET_SELECTED_NAMES = (
 )
 
 
-def align_up(value: int, align: int) -> int:
-    return (value + align - 1) & ~(align - 1)
-
-
 class S11EdfSupersetPatcher:
     def __init__(self, asf):
         self.asf = asf
-        self._edf_schema_layout = None
-
-    def edf_schema_layout(self):
-        if self._edf_schema_layout is None:
-            self._edf_schema_layout = discover_edf_schema_layout(
-                self.asf.fw,
-                self.asf.APPL_OFF,
-                self.asf.CONF_OFF,
-                self.asf.CONF_SIZE,
-                self.asf.FLASH_BASE,
-            )
-        return self._edf_schema_layout
+        self.layout = discover_edf_schema_layout(
+            asf.fw, asf.APPL_OFF, asf.CONF_OFF, asf.CONF_SIZE, asf.FLASH_BASE
+        )
+        # EDF text follows the stream headers. Earlier DataItem and STR
+        # fields can also look like short units such as "%" or "L".
+        self.stream_base = asf.globals_offset(16)
+        self.strings_start = self.stream_base + self.layout.stream_count * STREAM_HEADER_SIZE
+        if self.stream_base < asf.CONF_OFF or self.strings_start > asf.CONF_CRC_OFF:
+            raise ValueError("EDF stream headers are outside CONF")
+        self.string_ptrs = self.collect_string_ptrs()
 
     def stream_header_slots(self):
-        base = self.asf.globals_offset(16)
         out = []
         tags = set()
-        for index in range(self.edf_schema_layout().stream_count):
-            off = base + index * STREAM_HEADER_SIZE
+        for index in range(self.layout.stream_count):
+            off = self.stream_base + index * STREAM_HEADER_SIZE
             period = self.asf.u16(off)
             samples = self.asf.u16(off + 2)
             count = self.asf.u16(off + 4)
@@ -379,8 +372,10 @@ class S11EdfSupersetPatcher:
                 raise ValueError(
                     "EDF stream %s has nonzero reserved header field" % tag
                 )
-            if table_off is None and (count != 0 or table_ptr != 0):
-                raise ValueError("EDF stream %s signal table is outside image" % tag)
+            if (count or table_ptr) and (
+                    table_off is None or table_off < self.asf.CONF_OFF or
+                    table_off + count * STREAM_SIGNAL_SIZE > self.asf.CONF_CRC_OFF):
+                raise ValueError("EDF stream %s signal table is outside CONF" % tag)
             out.append({
                 "index": index,
                 "offset": off,
@@ -417,9 +412,9 @@ class S11EdfSupersetPatcher:
                 "offset": off,
                 "var_id": self.asf.u16(off),
                 "name_ptr": name_ptr,
-                "name": self.asf.string_at_ptr(name_ptr) or "",
+                "name": self.edf_string(name_ptr),
                 "unit_ptr": unit_ptr,
-                "unit": self.asf.string_at_ptr(unit_ptr, allow_empty=True) or "",
+                "unit": self.edf_string(unit_ptr),
                 "scale": struct.unpack_from("<f", self.asf.fw, off + 12)[0],
             })
         return out
@@ -447,61 +442,48 @@ class S11EdfSupersetPatcher:
             out.append((rows[0]["var_id"], label, unit, scale))
         return out
 
-    def find_existing_string_ptr(self, text):
-        if text == "":
-            return None
-        needle = text.encode("ascii") + b"\x00"
-        pos = self.asf.fw.find(needle, self.asf.search_start)
-        if pos < 0:
-            return None
-        return self.asf.off_to_addr(pos)
+    def summary_record_offsets(self):
+        header = self.asf.globals_offset(15)
+        count = self.asf.u16(header + 4)
+        start = self.asf.ptr_to_off(self.asf.u32(header + 8))
+        size = count * SUMMARY_RECORD_SIZE
+        if start is None or start < self.asf.CONF_OFF or start + size > self.asf.CONF_CRC_OFF:
+            raise ValueError("STR SummaryRecord table is outside CONF")
+        return range(start, start + size, SUMMARY_RECORD_SIZE)
 
-    def resolve_str_string_ptrs(self, texts):
+    def edf_string(self, ptr):
+        # A null unit is valid. An invalid pointer must fail the schema check
+        # even if it happens to point at the expected text.
+        if not ptr:
+            return ""
+        off = self.asf.ptr_to_off(ptr)
+        if off is None or not self.strings_start <= off < self.asf.CONF_CRC_OFF:
+            return None
+        max_len = min(120, self.asf.CONF_CRC_OFF - off - 1)
+        return self.asf.string_at_ptr(ptr, max_len=max_len, allow_empty=True)
+
+    def collect_string_ptrs(self):
         ptrs = {"": 0}
-        needed = []
-        needed_set = set()
-        for text in texts:
-            if text in ptrs:
-                continue
-            ptr = self.find_existing_string_ptr(text)
-            if ptr is None:
-                if text not in needed_set:
-                    needed_set.add(text)
-                    needed.append(text)
-            else:
-                ptrs[text] = ptr
+        for off in self.summary_record_offsets():
+            for field in (24, 28):
+                ptr = self.asf.u32(off + field)
+                text = self.edf_string(ptr)
+                if text:
+                    ptrs.setdefault(text, ptr)
+        for stream in self.stream_headers():
+            for signal in self.stream_signals(stream):
+                for field in ("name", "unit"):
+                    if signal[field]:
+                        ptrs.setdefault(signal[field], signal[field + "_ptr"])
+        return ptrs
 
-        if not needed:
-            return ptrs, 0
-
-        alloc_size = sum(len(text.encode("ascii")) + 1 for text in needed)
-        off = self.find_conf_slack(alloc_size, align=4)
-        for text in needed:
-            ptrs[text] = self.asf.off_to_addr(off)
+    def string_ptr(self, text):
+        if text not in self.string_ptrs:
             raw = text.encode("ascii") + b"\x00"
+            off = self.asf.allocate_conf(len(raw), alignment=1)
             self.asf.fw[off:off + len(raw)] = raw
-            off += len(raw)
-        return ptrs, len(needed)
-
-    def find_conf_slack(self, size, align=4):
-        start = self.asf.CONF_OFF
-        end = self.asf.CONF_OFF + self.asf.CONF_SIZE - 2
-        data = self.asf.fw
-        best = None
-        off = start
-        while off < end:
-            while off < end and data[off] != 0xFF:
-                off += 1
-            run_start = off
-            while off < end and data[off] == 0xFF:
-                off += 1
-            run_end = off
-            candidate = align_up(run_start, align)
-            if candidate + size <= run_end:
-                best = candidate
-        if best is None:
-            raise ValueError("not enough erased CONF slack for %d-byte EDF patch" % size)
-        return best
+            self.string_ptrs[text] = self.asf.off_to_addr(off)
+        return self.string_ptrs[text]
 
     def stream_is_already_superset(self, stream, resolved_signals):
         signals = self.stream_signals(stream)
@@ -523,42 +505,10 @@ class S11EdfSupersetPatcher:
             print("Patching EDF %s stream... already superset" % tag)
             return 0
 
-        existing_signals = self.stream_signals(stream)
-        existing_strings = {}
-        for sig in existing_signals:
-            existing_strings.setdefault(sig["name"], sig["name_ptr"])
-            existing_strings.setdefault(sig["unit"], sig["unit_ptr"])
-
-        needed_strings = []
-        needed_set = set()
-        ptrs = {"": 0}
-        for _sig_id, name, unit, _scale in resolved_signals:
-            for text in (name, unit):
-                if text in ptrs:
-                    continue
-                ptr = existing_strings.get(text)
-                if ptr is None:
-                    ptr = self.find_existing_string_ptr(text)
-                if ptr is None:
-                    if text not in needed_set:
-                        needed_set.add(text)
-                        needed_strings.append(text)
-                else:
-                    ptrs[text] = ptr
-
-        table_size = len(resolved_signals) * STREAM_SIGNAL_SIZE
-        strings_size = sum(len(text.encode("ascii")) + 1 for text in needed_strings)
-        strings_start_rel = align_up(table_size, 4)
-        alloc_size = strings_start_rel + strings_size
-        alloc_off = self.find_conf_slack(alloc_size, align=4)
-        table_off = alloc_off
-        string_off = alloc_off + strings_start_rel
-
-        for text in needed_strings:
-            ptrs[text] = self.asf.off_to_addr(string_off)
-            raw = text.encode("ascii") + b"\x00"
-            self.asf.fw[string_off:string_off + len(raw)] = raw
-            string_off += len(raw)
+        strings_before = len(self.string_ptrs)
+        table_off = stream["signal_table_off"]
+        if stream["signal_count"] != len(resolved_signals):
+            table_off = self.asf.allocate_conf(len(resolved_signals) * STREAM_SIGNAL_SIZE)
 
         for index, (sig_id, name, unit, scale) in enumerate(resolved_signals):
             off = table_off + index * STREAM_SIGNAL_SIZE
@@ -568,8 +518,8 @@ class S11EdfSupersetPatcher:
                 off,
                 sig_id,
                 0,
-                ptrs[name],
-                ptrs[unit],
+                self.string_ptr(name),
+                self.string_ptr(unit),
                 scale,
             )
 
@@ -577,7 +527,7 @@ class S11EdfSupersetPatcher:
         self.asf.write_u32(stream["offset"] + 12, self.asf.off_to_addr(table_off))
         print(
             "Patching EDF %s stream... %d signals, table 0x%06X, %d strings"
-            % (tag, len(resolved_signals), table_off, len(needed_strings))
+            % (tag, len(resolved_signals), table_off, len(self.string_ptrs) - strings_before)
         )
         return 1
 
@@ -623,9 +573,8 @@ class S11EdfSupersetPatcher:
 
     def find_csl_event_schema(self):
         base = self.asf.globals_offset(17)
-        layout = self.edf_schema_layout()
-        schema_bytes = layout.event_stride
-        for row_index in range(layout.event_count):
+        schema_bytes = self.layout.event_stride
+        for row_index in range(self.layout.event_count):
             off = base + row_index * schema_bytes
             if schema_bytes == EVENT_SCHEMA_SIZE:
                 label_count = self.asf.u16(off + 2)
@@ -699,13 +648,6 @@ class S11EdfSupersetPatcher:
         return self.asf.var_name(selected)
 
     def patch_str_summary(self):
-        header = self.asf.globals_offset(15)
-        count = self.asf.u16(header + 4)
-        table_off = self.asf.ptr_to_off(self.asf.u32(header + 8))
-        if (table_off is None or
-                table_off + count * SUMMARY_RECORD_SIZE > len(self.asf.fw)):
-            raise ValueError("STR SummaryRecord pointer is outside image")
-
         metadata_by_key = {row[0]: row[1:] for row in STR_SUPERSET_METADATA}
         wanted_keys = set(STR_SUPERSET_KEYS)
         if set(metadata_by_key) != wanted_keys:
@@ -720,19 +662,11 @@ class S11EdfSupersetPatcher:
                 raise ValueError("duplicate STR selected name %s" % name)
             metadata_by_name[name] = row[1:]
 
-        strings = []
-        for (_key, label, unit, _summary_spool_multiplier,
-             _edf_physical_divisor,
-             _spool_enabled, _reserved16) in STR_SUPERSET_METADATA:
-            strings.append(label)
-            strings.append(unit)
-        string_ptrs, strings_written = self.resolve_str_string_ptrs(strings)
-
+        strings_before = len(self.string_ptrs)
         found = set()
         activated = 0
         hydrated = 0
-        for index in range(count):
-            off = table_off + index * SUMMARY_RECORD_SIZE
+        for off in self.summary_record_offsets():
             key = self.summary_key(off)
             selected_name = self.summary_selected_name(off)
             metadata = metadata_by_name.get(selected_name)
@@ -754,8 +688,8 @@ class S11EdfSupersetPatcher:
                 self.asf.write_u8(off + 21, 1)
                 activated += 1
             self.asf.write_u16(off + 22, reserved16)
-            self.asf.write_u32(off + 24, string_ptrs[label])
-            self.asf.write_u32(off + 28, string_ptrs[unit])
+            self.asf.write_u32(off + 24, self.string_ptr(label))
+            self.asf.write_u32(off + 28, self.string_ptr(unit))
             struct.pack_into(
                 "<f", self.asf.fw, off + 32, edf_physical_divisor
             )
@@ -768,6 +702,7 @@ class S11EdfSupersetPatcher:
             missing += 1
         if missing:
             print("  WARN: %d STR superset rows were not found in this image" % missing)
+        strings_written = len(self.string_ptrs) - strings_before
         print(
             "Patching EDF STR summary... %d rows activated, %d rows hydrated, %d strings, %d/%d present"
             % (activated, hydrated, strings_written, len(found), len(STR_SUPERSET_METADATA))

@@ -443,6 +443,7 @@ class S11Firmware(object):
         self.FGBL_OFF, self.FGBL_SIZE = self.layout["FGBL"]
         self.CONF_OFF, self.CONF_SIZE = self.layout["CONF"]
         self.APPL_OFF, self.APPL_SIZE = self.layout["APPL"]
+        self.CONF_CRC_OFF = self.CONF_OFF + self.CONF_SIZE - 2
         self._missing_fgbl = None if self.has_fgbl else bytes(self.fw[:self.CONF_OFF])
         self._rpc_json_index = None
         self._conf_free = None
@@ -730,7 +731,7 @@ class S11Firmware(object):
         if self._conf_free is None:
             # Use the large gap between the tables and footer, not small FF
             # fields inside descriptors. Keep reservations even before writing.
-            runs = list(re.finditer(rb"\xff+", self.fw[self.CONF_OFF:self.APPL_OFF]))
+            runs = list(re.finditer(rb"\xff+", self.fw[self.CONF_OFF:self.CONF_CRC_OFF]))
             if not runs:
                 raise ValueError("CONF has no erased allocation space")
             gap = max(runs, key=lambda run: run.end() - run.start())
