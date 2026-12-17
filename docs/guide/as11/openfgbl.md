@@ -42,10 +42,10 @@ make as11-openfgbl-config
 make as11-openfgbl
 ```
 
-When building with 'make' it writes the 128 KiB image to `build/openfgbl/openfgbl-image.bin`.
+When building with `make` it writes the 128 KiB image to `build/openfgbl/openfgbl-image.bin`.
 
 On the first build, enter `v` to read the license or `y` to accept it.
-Make remembers acceptance in the Airbreak checkout until the license
+`make` remembers acceptance in the Airbreak checkout until the license
 changes. For an unattended build, review `openfgbl/LICENSE` and pass its
 SHA-256 digest as `OPENFGBL_ACCEPT_LICENSE=<sha256>` to accept it for
 that build only.
@@ -62,17 +62,17 @@ device.
 Build a 2 MiB image with OpenFGBL and a byte-for-byte copy of CONF and
 APPL from your [firmware backup](openocd.md#dump-the-firmware).
 
-Make reads `as11.bin` from the repository root, or `as11-apcx.bin`, the
+`make` reads `as11.bin` from the repository root, or `as11-apcx.bin`, the
 [backup without the bootloader](openocd.md#dump-the-firmware), if
 `as11.bin` is missing. To use another backup, pass `AS11_FIRMWARE=PATH`.
-Make shows the selected file in the console and `make.log`.
+`make` shows the selected file in the console and `make.log`.
 
 ```bash
 make as11-openfgbl-full
 ```
 
-Make saves the image as `build/as11-openfgbl-full.bin`. To also apply
-[Airbreak patches](patching.md), run the following command. Make saves
+`make` saves the image as `build/as11-openfgbl-full.bin`. To also apply
+[Airbreak patches](patching.md), run the following command. `make` saves
 the patched image as `build/as11-patched.bin`.
 
 ```bash
