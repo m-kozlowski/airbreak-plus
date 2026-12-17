@@ -42,7 +42,7 @@ make as11-openfgbl-config
 make as11-openfgbl
 ```
 
-Make writes the 128 KiB image to `build/openfgbl/openfgbl-image.bin`.
+When building with 'make' it writes the 128 KiB image to `build/openfgbl/openfgbl-image.bin`.
 
 On the first build, enter `v` to read the license or `y` to accept it.
 Make remembers acceptance in the Airbreak checkout until the license
