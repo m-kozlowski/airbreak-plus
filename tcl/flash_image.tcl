@@ -1,18 +1,37 @@
 # Image file operations shared by the AirSense OpenOCD configurations.
 
+proc read_image_part {source offset length} {
+	set input [::open $source rb]
+	try {
+		fconfigure $input -translation binary
+		::seek $input $offset
+		::read $input $length
+	} finally {
+		::close $input
+	}
+}
+
 # Copy part of an image file to a temporary file, for commands that take a
 # whole file. The caller deletes the copy.
 proc image_part {source offset length} {
-	set input [::open $source rb]
-	fconfigure $input -translation binary
-	::seek $input $offset
-	set data [::read $input $length]
-	::close $input
-	set part [file join [pwd] ".airbreak-part-[pid].bin"]
-	set output [::open $part wb]
-	fconfigure $output -translation binary
-	::puts -nonewline $output $data
-	::close $output
+	set data [read_image_part $source $offset $length]
+	# Verification can split a temporary image into bank-sized parts.
+	# OpenOCD verifies only the bytes actually present in each file.
+	set part [file tempfile]
+	if {[catch {
+		set output [::open $part wb]
+		try {
+			fconfigure $output -translation binary
+			::puts -nonewline $output $data
+			::flush $output
+		} finally {
+			::close $output
+		}
+		if {[file size $part] != $length} {error "short image copy from $source"}
+	} detail]} {
+		file delete -force $part
+		error $detail
+	}
 	return $part
 }
 
@@ -56,6 +75,21 @@ proc verify_bank_part {source bank offset length} {
 	}
 }
 
+# Evaluate resume_if in the caller after the operation, including on error.
+# A target that was already halted stays halted.
+proc with_halted_target {resume_if body} {
+	set target [target current]
+	set state [$target curstate]
+	try {
+		if {$state ne "halted"} {halt}
+		uplevel 1 $body
+	} finally {
+		if {$state eq "running" && [uplevel 1 [list expr $resume_if]] && [$target curstate] eq "halted"} {
+			resume
+		}
+	}
+}
+
 # Compare flash memory from the start of the first flash bank with an image
 # file, or with its first length bytes. The image may span banks.
 proc verify {path {length ""}} {
@@ -75,18 +109,11 @@ proc verify_from_bank_start {path length} {
 	}
 	set length [expr {$length}]
 	set banks [image_banks $source $length]
-	# Halt a running CPU for the comparison and resume it, also after a mismatch.
-	set running [expr {[[target current] curstate] eq "running"}]
-	if {$running} {halt}
-	echo "Comparing $length bytes of flash memory with $path..."
-	set failed [catch {
+	with_halted_target 1 {
+		echo "Comparing $length bytes of flash memory with $path..."
 		foreach bank $banks {
 			verify_bank_part $source {*}$bank
 		}
-	} result]
-	if {$running} {resume}
-	if {$failed} {
-		error $result
 	}
 	echo "Flash memory matches."
 }
