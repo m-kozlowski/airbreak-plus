@@ -127,10 +127,11 @@ AS11_CFLAGS := \
 	-nostdinc \
 	-ffreestanding
 
-AS11_NOR_READER_SRC := patches/stubs/as11-nor-sram-reader.c
-AS11_NOR_READER_ELF := $(BUILD)/as11-nor-sram-reader.elf
-AS11_NOR_READER_BIN := $(BUILD)/as11-nor-sram-reader.bin
-AS11_NOR_READER_CFLAGS := \
+AS11_SRAM_STUBS := as11-nor-sram-reader as11-flash-sram-writer
+AS11_SRAM_ADDR_as11-nor-sram-reader := 0x24000000
+# Writer layout: tcl/as11-writer.tcl, patches/stubs/as11-flash-sram-writer.c and run-ocd.sh.
+AS11_SRAM_ADDR_as11-flash-sram-writer := 0x20000000
+AS11_SRAM_CFLAGS := \
 	-g \
 	-Os \
 	-mcpu=cortex-m7 \
@@ -153,7 +154,7 @@ AS11_PAYLOAD_FLAGS := $(sort $(filter AS11_PAYLOAD_CFLAGS_%,$(.VARIABLES)))
 AS11_SERVICE_FLAGS := FGBL_SERVICE_CORE_PIN AS11_PAYLOAD_CFLAGS_as11_fgbl_service_extension AS11_PAYLOAD_CFLAGS_as11_fgbl_lz4
 $(eval $(call compiler_config,as11,CC AS AS11_CFLAGS $(filter-out $(AS11_SERVICE_FLAGS),$(AS11_PAYLOAD_FLAGS))))
 $(eval $(call compiler_config,as11-service,$(AS11_SERVICE_FLAGS)))
-$(eval $(call compiler_config,as11-nor,CC AS11_NOR_READER_CFLAGS))
+$(eval $(call compiler_config,as11-sram,CC CROSS OBJCOPY AS11_SRAM_CFLAGS))
 $(eval $(call compiler_config,openfgbl,OPENFGBL_DIR OPENFGBL_DIR_PIN CC OBJCOPY CROSS))
 
 # Probe sizes feed the code-cave allocator for each region and version.
@@ -283,7 +284,7 @@ endef
 
 $(foreach p,$(AS11_PAYLOAD_NAMES),$(eval $(call AS11_PAYLOAD_STAMP_template,$(p))))
 
-.PHONY: as11 as11-binaries as11-nor-sram-reader
+.PHONY: as11 as11-binaries $(AS11_SRAM_STUBS)
 
 # Check the input for $(1) against output paths $(2) before opening the log.
 define as11_start_build
@@ -365,19 +366,38 @@ clean-openfgbl:
 		$(RM) "$(OPENFGBL_BUILD)"/* && rmdir "$(OPENFGBL_BUILD)"; \
 	fi
 
-$(AS11_NOR_READER_ELF): $(AS11_NOR_READER_SRC) Makefile Makefile.as11 $(BUILD)/as11-nor.flags | $(BUILD)
-	$(CC) $(AS11_NOR_READER_CFLAGS) $(DEPFLAGS) \
-		-Wl,-Ttext=0x24000000 \
+$(AS11_SRAM_STUBS:%=$(BUILD)/%.elf): $(BUILD)/%.elf: $(PATCH_STUBS)/%.c \
+		Makefile Makefile.as11 $(BUILD)/as11-sram.flags | $(BUILD)
+	$(CC) $(AS11_SRAM_CFLAGS) $(DEPFLAGS) \
+		-Wl,-Ttext=$(AS11_SRAM_ADDR_$*) \
 		-Wl,-e,_start \
 		-Wl,--build-id=none \
 		-o $@ $<
 
-$(AS11_NOR_READER_BIN): $(AS11_NOR_READER_ELF)
-	$(OBJCOPY) -O binary $< $@
+# OpenOCD starts each stub at its load address. The writer has a trailing
+# little-endian CRC32 that OpenOCD checks before loading the code.
+$(AS11_SRAM_STUBS:%=$(BUILD)/%.bin): $(BUILD)/%.bin: $(BUILD)/%.elf
+	@entry=$$($(CROSS)nm $< | awk '$$3 == "_start" { print "0x" $$1 }'); \
+		[ "$$entry" = "$(AS11_SRAM_ADDR_$*)" ] || { \
+			echo "$<: expected _start at $(AS11_SRAM_ADDR_$*), got $$entry" >&2; exit 1; \
+		}
+	@set -e; \
+	tmp=$$(mktemp '$@.XXXXXX'); \
+	trap 'rm -f "$$tmp"' EXIT; \
+	$(OBJCOPY) -O binary '$<' "$$tmp"; \
+	if [ '$*' = as11-flash-sram-writer ]; then \
+		python3 -c 'import sys, zlib; sys.stdout.buffer.write(zlib.crc32(sys.stdin.buffer.read()).to_bytes(4, "little"))' \
+			< "$$tmp" >> "$$tmp"; \
+	fi; \
+	mv "$$tmp" '$@'
 
-as11-nor-sram-reader: $(AS11_NOR_READER_BIN)
+as11-nor-sram-reader: $(BUILD)/as11-nor-sram-reader.bin
 	@echo "AS11 NOR SRAM reader built:"
-	@echo "  $(AS11_NOR_READER_BIN)"
+	@echo "  $<"
+
+as11-flash-sram-writer: $(BUILD)/as11-flash-sram-writer.bin
+	@echo "AS11 flash SRAM writer built:"
+	@echo "  $<"
 
 # Air11 image $(1) with the options $(2) of this image.
 air11_image = $(eval $(call patch_image_rule,$(1),air11,patch-airsense-s11.py,$(AS11_FIRMWARE),$(2),AIR11_PATCH_ARGS))

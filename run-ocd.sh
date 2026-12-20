@@ -124,4 +124,39 @@ if (( ${#commands[@]} )); then
         unset ::run_ocd_batch')
 fi
 
-openocd "${openocd_args[@]}"
+filter_writer_halts() {
+    # Keep draining diagnostics until OpenOCD closes the pipe after a signal.
+    trap '' INT QUIT TERM
+    local halt_re='^\[[^][]+\] halted due to breakpoint, current mode: Thread[[:space:]]*$'
+    # OpenOCD can report the writer's return BKPT or the instruction after it.
+    # DTCM layout: tcl/as11-writer.tcl, Makefile.as11 and patches/stubs/as11-flash-sram-writer.c.
+    # Match its private stack too. Tcl reports the result from r0 and r1.
+    local return_re='^xPSR: 0x[[:xdigit:]]{8} pc: 0x2000000[46] msp: 0x20020000[[:space:]]*$'
+    local line pending=
+    while IFS= read -r line; do
+        if [[ -n $pending ]]; then
+            if [[ $line =~ $return_re ]]; then
+                pending=
+                continue
+            fi
+            printf '%s' "$pending"
+            pending=
+        fi
+        if [[ $line =~ $halt_re ]]; then
+            pending=$line$'\n'
+        else
+            printf '%s\n' "$line"
+        fi
+    done
+    printf '%s' "$pending" "$line"
+}
+
+if [[ $cfg == as11 ]]; then
+    # Filter stderr while preserving stdout and OpenOCD's exit status.
+    {
+        openocd "${openocd_args[@]}" 2>&1 1>&3 3>&- | filter_writer_halts >&2 3>&-
+        exit "${PIPESTATUS[0]}"
+    } 3>&1
+else
+    openocd "${openocd_args[@]}"
+fi
