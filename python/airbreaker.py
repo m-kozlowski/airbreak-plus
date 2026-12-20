@@ -1483,16 +1483,25 @@ class App(tk.Tk):
                 icon="warning", default="no"):
             return
         region = self.region_var.get()
+        mode = self.mode()
         risk = ("An interrupted bootloader write leaves a device that only SWD can recover. "
-                if self.mode() != "swd" and "--include-bootloader" in self.region() else "")
+                if mode != "swd" and "--include-bootloader" in self.region() else "")
+        if mode == "native":
+            kind = "update"
+            power = "Keep the device powered until the home screen appears after the restart."
+            wait = "Stay connected until the log says Update triggered. " + power
+            done = "Update triggered. " + power
+        else:
+            kind = "flash"
+            wait = "Keep the device powered and connected until the log says Done."
+            done = "%s flashed" % path
         if not messagebox.askyesno(
-                TITLE, "Flash %s of %s to the %s device over %s?\n\n%sKeep the device and the connection up until "
-                "the log says Done." % (region, path, self.platform.name, self.link_text(), risk),
+                TITLE, "Flash %s of %s to the %s device over %s?\n\n%s%s" %
+                (region, path, self.platform.name, self.link_text(), risk, wait),
                 icon="warning", default="no"):
             return
         self.pending = file_id(path)
-        self.run_device("flash", path, "Flashing %s of %s" % (region, path), "%s flashed" % path, kind="flash",
-                        flashing=True)
+        self.run_device("flash", path, "Flashing %s of %s" % (region, path), done, kind=kind, flashing=True)
 
     def device_verify(self):
         path = self.flash_image()
@@ -1538,7 +1547,10 @@ class App(tk.Tk):
 
     def finished(self):
         code = self.proc.wait()
-        if code == 0:
+        if code == 0 and self.kind == "update":
+            self.flashed = None
+            self.append("=== %s ===" % self.done, "warn")
+        elif code == 0:
             if self.kind == "build":
                 self.built = self.pending
             elif self.kind == "dump" and self.platform.name == "air11":
