@@ -114,8 +114,9 @@ will vary by seller, region, and shipping.
 
 | Adapter | Approx. price | Status | Notes |
 |---------|---------------|--------|-------|
-| [Jhoinrch RH02 Elite](https://www.amazon.com/dp/B0G6KHBGCJ) | ~ $30 | works reliably out of the box | Recommended current easy path. |
-| [Jhoinrch RH02 Plus](https://www.amazon.com/dp/B0F9F9J3WN) | ~ $20 | works reliably out of the box | Recommended current easy path. |
+| [Jhoinrch RH02 Elite](https://www.amazon.com/dp/B0G6KHBGCJ) | ~ $30 | recommended | Works reliably out of the box. |
+| [Jhoinrch RH02 Plus](https://www.amazon.com/dp/B0F9F9J3WN) | ~ $20 | recommended | Works reliably out of the box. |
+| [WeAct USB2CANFDV2](https://aliexpress.com/item/1005012859237229.html) | ~ $9 | recommended | Works reliably out of the box. [GitHub](https://github.com/WeActStudio/WeActStudio.USB2CANFDV2) |
 | [LC_CANABLE_V2.1](https://www.amazon.com/dp/B0CPHQ2JDY) | ~ $15 | works reliably after firmware upgrade | Use [Elmue CANable 2.5 firmware](https://github.com/Elmue/CANable-2.5-firmware-Slcan-and-Candlelight). |
 | [FYSETC UCAN](https://www.fysetc.com/products/fysetc-ucan-board) | ~ $10 | works reliably after firmware upgrade | Use the [Elmue project fork](https://github.com/m-kozlowski/CANable-2.5-firmware-Slcan-and-Candlelight) with STM32F0 and STM32G0 support |
 | [WeAct USB2CANFDV1](https://aliexpress.com/item/1005007126451299.html) | ~ $10 | works reliably after firmware upgrade | Use the same [project fork](https://github.com/m-kozlowski/CANable-2.5-firmware-Slcan-and-Candlelight). Factory firmware replacement needs [OpenOCD unlock/program steps](#flashing-weact-usb2canfdv1) because of flash protection. |
