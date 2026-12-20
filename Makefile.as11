@@ -2,6 +2,13 @@ AS11_FIRMWARE ?= as11.bin
 AS11_PATCHED ?= $(BUILD)/as11-patched.bin
 AIR11_PATCH_ARGS ?= $(PATCH_ARGS)
 
+ifeq ($(origin AS11_FIRMWARE),file)
+ifeq ($(wildcard as11.bin as11-apcx.bin),as11-apcx.bin)
+AS11_FIRMWARE := as11-apcx.bin
+AS11_INPUT_MESSAGE := as11.bin not found, using $(AS11_FIRMWARE)
+endif
+endif
+
 AS11_PATCHER_DEPS := \
 	Makefile.as11 \
 	python/patch-airsense-s11.py \
@@ -278,14 +285,29 @@ $(foreach p,$(AS11_PAYLOAD_NAMES),$(eval $(call AS11_PAYLOAD_STAMP_template,$(p)
 
 .PHONY: as11 as11-binaries as11-nor-sram-reader
 
+# Check the input for $(1) against output paths $(2) before opening the log.
+define as11_start_build
+	@set -e; \
+	input='$(AS11_FIRMWARE)'; \
+	if [ ! -f "$$input" ]; then echo "Firmware input not found: $$input" >&2; exit 1; fi; \
+	for output in '$(MAKE_LOG)' $(2); do \
+		if [ "$$input" -ef "$$output" ]; then \
+			echo "Refusing to overwrite firmware input: $$input" >&2; exit 1; \
+		fi; \
+	done; \
+	printf '%s\n' '$(or $(AS11_INPUT_MESSAGE),Using $(AS11_FIRMWARE) for $(1))' | tee '$(MAKE_LOG)'
+endef
+
 ifeq ($(OPENFGBL),1)
 as11: as11-openfgbl-full
-AS11_IMAGE_ARGS := AS11_FIRMWARE='$(OPENFGBL_FULL)'
+AS11_PATCH_INPUT := $(OPENFGBL_FULL)
+else
+AS11_PATCH_INPUT := $(AS11_FIRMWARE)
 endif
 
 as11:
 ifneq ($(OPENFGBL),1)
-	@: > '$(MAKE_LOG)'
+	$(call as11_start_build,patching,'$(AS11_PATCHED)')
 endif
 	@if $(MAKE) --no-print-directory -q $(AS11_PAYLOAD_STAMPS) $(AS11_PAYLOAD_LAYOUT_TSVS); then \
 		:; \
@@ -295,7 +317,7 @@ endif
 		printf 'Building payloads\n'; \
 		$(MAKE) --no-print-directory as11-binaries; \
 	fi
-	$(MAKE) --no-print-directory $(AS11_PATCHED) $(AS11_IMAGE_ARGS)
+	$(MAKE) --no-print-directory $(AS11_PATCHED) AS11_FIRMWARE='$(AS11_PATCH_INPUT)'
 	@printf '\nFirmware image:\n  %s\n' '$(AS11_PATCHED)' | tee -a '$(MAKE_LOG)'
 
 as11-binaries: $(AS11_PAYLOAD_STAMPS) $(AS11_PAYLOAD_LAYOUT_TSVS)
@@ -322,23 +344,11 @@ as11-openfgbl: $(OPENFGBL_BUILD)/openfgbl-image.bin
 # The selected dump may be older than the last build. Compare the composed
 # image so a change of input is picked up without repatching identical bytes.
 as11-openfgbl-full: $(OPENFGBL_BUILD)/openfgbl-image.bin
+	$(call as11_start_build,CONF and APPL,'$(OPENFGBL_FULL)' $(if $(filter 1,$(OPENFGBL)),'$(AS11_PATCHED)'))
 	@set -e; \
-	input='$(AS11_FIRMWARE)'; \
-	if [ '$(origin AS11_FIRMWARE)' = file ] && [ ! -e "$$input" ] && [ -f as11-apcx.bin ]; then \
-		input=as11-apcx.bin; \
-		message="as11.bin not found, using $$input"; \
-	else \
-		message="Using $$input for CONF and APPL"; \
-	fi; \
-	for output in '$(OPENFGBL_FULL)' '$(MAKE_LOG)' $(if $(filter 1,$(OPENFGBL)),'$(AS11_PATCHED)'); do \
-		if [ "$$input" -ef "$$output" ]; then \
-			echo "Refusing to overwrite firmware input: $$input" >&2; exit 1; \
-		fi; \
-	done; \
-	printf '%s\n' "$$message" | tee '$(MAKE_LOG)'; \
 	tmp=$$(mktemp '$(OPENFGBL_FULL).XXXXXX'); \
 	trap 'rm -f "$$tmp"' EXIT; \
-	python3 python/resmed_image.py compose "$$tmp" --fgbl '$<' --conf "$$input" --appl "$$input" >/dev/null; \
+	python3 python/resmed_image.py compose "$$tmp" --fgbl '$<' --conf '$(AS11_FIRMWARE)' --appl '$(AS11_FIRMWARE)' >/dev/null; \
 	if ! cmp -s "$$tmp" '$(OPENFGBL_FULL)'; then mv "$$tmp" '$(OPENFGBL_FULL)'; fi
 	@printf 'OpenFGBL full image: %s\n' '$(OPENFGBL_FULL)' | tee -a '$(MAKE_LOG)'
 
