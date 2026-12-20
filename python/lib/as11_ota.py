@@ -1,0 +1,329 @@
+"""Build, decode and reconstruct Air11 OTA containers."""
+
+from __future__ import annotations
+
+import binascii
+import hashlib
+import struct
+from dataclasses import dataclass, field, replace
+
+from .as11_firmware import (
+    AS11_APCX_BLOCKS, AS11_BLOCK_NAMES, AS11_FLASH_BASE, AS11_FULL_IMAGE_SIZE, AS11_LAYOUT,
+    as11_boot_id, as11_bootloader, as11_has_fgbl, as11_layout_for_image,
+)
+
+
+MAGIC = b"OTA!"
+FORMAT_0005 = b"0005"
+PRIMARY_SIZE = 0x58
+DESCRIPTOR_SIZE = 0x50
+PAYLOAD_OFFSET_0005 = PRIMARY_SIZE + DESCRIPTOR_SIZE
+SEGMENT_ENTRY = struct.Struct("<II")
+
+OFF_MAGIC = 0x00
+OFF_FORMAT = 0x04
+OFF_COMPONENT = 0x48
+COMPONENT_LEN = 0x10
+
+PACIFIC_FG = "PacificFG"
+
+
+@dataclass(frozen=True)
+class TargetRegion:
+    code: str
+    layout: dict[str, tuple[int, int]] = field(default_factory=lambda: AS11_LAYOUT, repr=False, hash=False)
+    conf_appl_compatibility_fingerprint_required: bool = False
+    fgbl_appl_compatibility_fingerprint_required: bool = False
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        if len(self.code.encode("ascii")) != 4:
+            raise ValueError(
+                f"TargetRegion code must be exactly 4 ASCII bytes, "
+                f"got {self.code!r}")
+
+    @property
+    def blocks(self) -> tuple[str, ...]:
+        if self.code == "FGCB":
+            return AS11_BLOCK_NAMES
+        if self.code == "APCX":
+            return AS11_APCX_BLOCKS
+        return (self.code,)
+
+    @property
+    def full_image_offset(self) -> int:
+        return self.layout[self.blocks[0]][0]
+
+    @property
+    def flash_start(self) -> int:
+        return AS11_FLASH_BASE + self.full_image_offset
+
+    @property
+    def size(self) -> int:
+        return sum(self.layout[name][1] for name in self.blocks)
+
+    @property
+    def flash_end(self) -> int:
+        return self.flash_start + self.size
+
+
+@dataclass(frozen=True)
+class SegmentEntry:
+    """One flash range and its byte offset in the source buffer."""
+
+    length: int
+    flash_start: int
+    data_offset: int = 0
+
+    @property
+    def data_end(self) -> int:
+        return self.data_offset + self.length
+
+    @property
+    def flash_end(self) -> int:
+        return self.flash_start + self.length
+
+
+TARGETS: dict[str, TargetRegion] = {
+    "APPL": TargetRegion(
+        "APPL",
+        conf_appl_compatibility_fingerprint_required=True,
+        fgbl_appl_compatibility_fingerprint_required=True,
+        notes="main app image"),
+    "CONF": TargetRegion(
+        "CONF",
+        conf_appl_compatibility_fingerprint_required=True,
+        notes="config/aux block before app"),
+    "APCX": TargetRegion(
+        "APCX",
+        fgbl_appl_compatibility_fingerprint_required=True,
+        notes="combined CONF+APPL range"),
+    "FGBL": TargetRegion(
+        "FGBL",
+        fgbl_appl_compatibility_fingerprint_required=True,
+        notes="bootloader / low updater region"),
+    "FGCB": TargetRegion(
+        "FGCB",
+        notes="complete internal flash image"),
+}
+
+
+def get_u32(buf: bytes, off: int) -> int:
+    return int.from_bytes(buf[off:off + 4], "little")
+
+
+def put_u32(buf: bytearray, off: int, value: int) -> None:
+    if not 0 <= value <= 0xFFFFFFFF:
+        raise ValueError(f"u32 out of range: {value!r}")
+    buf[off:off + 4] = value.to_bytes(4, "little")
+
+
+def crc32_final(data: bytes) -> int:
+    return binascii.crc32(data) & 0xFFFFFFFF
+
+
+def regions_in_payload(target: TargetRegion) -> list[tuple[str, int, int]]:
+    start = target.full_image_offset
+    regions = []
+    for name in target.blocks:
+        offset, size = target.layout[name]
+        regions.append((name, offset - start, size))
+    return regions
+
+
+def build_segment_table(segments: list[SegmentEntry]) -> bytes:
+    if not 1 <= len(segments) <= 0xFF:
+        raise ValueError(f"0005 segment count must be 1..255, got {len(segments)}")
+    return b"".join(SEGMENT_ENTRY.pack(seg.length, seg.flash_start) for seg in segments)
+
+
+def build_0005_rest(target: TargetRegion, payload: bytes) -> tuple[bytes, list[SegmentEntry]]:
+    segments = [SegmentEntry(length=len(payload), flash_start=target.flash_start)]
+    return build_segment_table(segments) + payload, segments
+
+
+def parse_segments(rest: bytes, count: int, *, table_offset: int) -> dict:
+    """Decode entries in file order, retaining the declared ranges even for partial files."""
+    table_size = count * SEGMENT_ENTRY.size
+    table_ok = 1 <= count <= 0xFF and table_size <= len(rest)
+    segments = []
+    data_cursor = 0
+
+    if table_ok:
+        for length, flash_start in SEGMENT_ENTRY.iter_unpack(rest[:table_size]):
+            segments.append(SegmentEntry(length, flash_start, table_offset + table_size + data_cursor))
+            data_cursor += length
+
+    segment_data_size = len(rest) - table_size if table_ok else None
+    return {
+        "segment_count": count,
+        "segment_table_size": table_size,
+        "segment_table_ok": table_ok,
+        "segment_data_size": segment_data_size,
+        "segment_data_expected_size": data_cursor if table_ok else None,
+        "segment_data_len_ok": table_ok and data_cursor == segment_data_size,
+        "segments": segments,
+    }
+
+
+def build_primary_header(*, fmt: bytes, component: str) -> bytes:
+    hdr = bytearray(PRIMARY_SIZE)
+    hdr[OFF_MAGIC:OFF_MAGIC + 4] = MAGIC
+    hdr[OFF_FORMAT:OFF_FORMAT + 4] = fmt
+    comp_bytes = component.encode("ascii")
+    if len(comp_bytes) > COMPONENT_LEN:
+        raise ValueError(f"component too long: {component!r}")
+    hdr[OFF_COMPONENT:OFF_COMPONENT + len(comp_bytes)] = comp_bytes
+    return bytes(hdr)
+
+
+def build_descriptor(target: TargetRegion, rest: bytes,
+                     *, primary_header: bytes,
+                     conf_appl_compatibility_fingerprint: int,
+                     fgbl_appl_compatibility_fingerprint: int,
+                     public_key_digest: bytes,
+                     segment_count: int) -> bytes:
+    if len(primary_header) != PRIMARY_SIZE:
+        raise ValueError(f"primary header must be {PRIMARY_SIZE} bytes")
+    if not 1 <= segment_count <= 0xFF:
+        raise ValueError(f"0005 segment count out of range: {segment_count}")
+    if len(public_key_digest) != 32:
+        raise ValueError("expected a 32-byte FGBL public-key digest")
+    desc = bytearray(DESCRIPTOR_SIZE)
+    put_u32(desc, 0x00, 1)
+    desc[0x04:0x08] = target.code.encode("ascii")
+    put_u32(desc, 0x08, conf_appl_compatibility_fingerprint)
+    put_u32(desc, 0x0C, fgbl_appl_compatibility_fingerprint)
+    desc[0x10:0x30] = public_key_digest
+    put_u32(desc, 0x40, len(rest))
+    put_u32(desc, 0x44, crc32_final(rest))
+    put_u32(desc, 0x48, segment_count)
+    # Descriptor CRC (0x4c) covers primary header + descriptor[0:0x4c]
+    put_u32(desc, 0x4C, crc32_final(primary_header + bytes(desc[:0x4C])))
+    return bytes(desc)
+
+
+def build_0005(target: TargetRegion, payload: bytes, *,
+               conf_appl_compatibility_fingerprint: int,
+               fgbl_appl_compatibility_fingerprint: int,
+               public_key_digest: bytes) -> bytes:
+    primary = build_primary_header(fmt=FORMAT_0005, component=PACIFIC_FG)
+    rest, segments = build_0005_rest(target, payload)
+    descriptor = build_descriptor(
+        target, rest,
+        primary_header=primary,
+        conf_appl_compatibility_fingerprint=conf_appl_compatibility_fingerprint,
+        fgbl_appl_compatibility_fingerprint=fgbl_appl_compatibility_fingerprint,
+        public_key_digest=public_key_digest,
+        segment_count=len(segments),
+    )
+    return primary + descriptor + rest
+
+
+def target_for_container(info: dict, *, base=None, layout=AS11_LAYOUT) -> TargetRegion | None:
+    """Resolve the OTA target against the incoming or retained flash layout."""
+    target = TARGETS.get(info.get("code"))
+    if info["format"] != FORMAT_0005 or target is None:
+        return None
+    if "FGBL" in target.blocks:
+        layout = info.get("layout", layout)
+    elif base is not None and as11_has_fgbl(base):
+        _, layout = as11_layout_for_image(base)
+    return replace(target, layout=layout)
+
+
+def parse_container(data: bytes) -> dict:
+    """Decode the OTA header and segment table, including their stored and computed CRCs."""
+    if len(data) < PRIMARY_SIZE:
+        raise ValueError(f"file too short for OTA container: {len(data)} bytes")
+    primary = data[:PRIMARY_SIZE]
+    magic = primary[OFF_MAGIC:OFF_MAGIC + 4]
+    fmt = primary[OFF_FORMAT:OFF_FORMAT + 4]
+    comp_raw = primary[OFF_COMPONENT:OFF_COMPONENT + COMPONENT_LEN]
+    component = comp_raw.split(b"\x00", 1)[0].decode("ascii", "replace")
+
+    info = {
+        "file_size":  len(data),
+        "file_sha256": hashlib.sha256(data).digest(),
+        "magic":      magic,
+        "magic_ok":   magic == MAGIC,
+        "format":     fmt,
+        "component":  component,
+    }
+
+    if fmt != FORMAT_0005:
+        raise ValueError(
+            f"unsupported OTA format {fmt!r}; expected {FORMAT_0005!r}")
+    if len(data) < PAYLOAD_OFFSET_0005:
+        raise ValueError(f"0005 container too short: {len(data)} bytes")
+    descriptor = data[PRIMARY_SIZE:PAYLOAD_OFFSET_0005]
+    exp_payload_len = get_u32(descriptor, 0x40)
+    container_size = PAYLOAD_OFFSET_0005 + exp_payload_len
+    # NOR file allocation can extend beyond the container's declared end.
+    rest = data[PAYLOAD_OFFSET_0005:container_size]
+    exp_payload_crc = get_u32(descriptor, 0x44)
+    exp_desc_crc = get_u32(descriptor, 0x4C)
+    act_payload_crc = crc32_final(rest)
+    act_desc_crc = crc32_final(primary + descriptor[:0x4C])
+    seg_info = parse_segments(rest, get_u32(descriptor, 0x48), table_offset=PAYLOAD_OFFSET_0005)
+    info.update({
+        "payload_offset":     PAYLOAD_OFFSET_0005,
+        "payload_size":       len(rest),
+        "rest_size":          len(rest),
+        "container_size":     container_size,
+        "trailing_size":      max(0, len(data) - container_size),
+        "code":               descriptor[0x04:0x08].decode("ascii", "replace"),
+        "marker":             get_u32(descriptor, 0x00),
+        "conf_appl_compatibility_fingerprint": get_u32(descriptor, 0x08),
+        "fgbl_appl_compatibility_fingerprint": get_u32(descriptor, 0x0C),
+        "fg_security_fingerprint": get_u32(descriptor, 0x10),
+        "payload_len_ok":     len(data) == container_size,
+        "expected_payload_len": exp_payload_len,
+        "payload_crc":        act_payload_crc,
+        "expected_payload_crc": exp_payload_crc,
+        "payload_crc_ok":     act_payload_crc == exp_payload_crc,
+        "descriptor_crc":     act_desc_crc,
+        "expected_desc_crc":  exp_desc_crc,
+        "descriptor_crc_ok":  act_desc_crc == exp_desc_crc,
+    })
+    info.update(seg_info)
+    return info
+
+
+def reconstruct_image(data: bytes, info: dict, block: TargetRegion,
+                      base: bytes | None = None) -> tuple[bytearray, TargetRegion, TargetRegion]:
+    """Place available segments in flash, retaining the FGBL needed to interpret the requested block."""
+    if base is not None and len(base) != AS11_FULL_IMAGE_SIZE:
+        raise ValueError('--base must be a complete 2 MiB internal-flash image')
+    target = target_for_container(info, base=base, layout=block.layout)
+    if info['component'] != PACIFIC_FG or target is None:
+        raise ValueError('firmware extraction requires a known PacificFG target; use --segment for raw data')
+    image = bytearray(base) if base is not None else bytearray(b'\xff' * AS11_FULL_IMAGE_SIZE)
+    # A base supplies only the blocks outside the target. Gaps in the OTA stay erased.
+    start = target.full_image_offset
+    image[start:start + target.size] = b'\xff' * target.size
+    missing = []
+    for index, seg in enumerate(info['segments']):
+        if not target.flash_start <= seg.flash_start <= seg.flash_end <= target.flash_end:
+            raise ValueError(f"segment {index} is outside {target.code}")
+        start = seg.flash_start - AS11_FLASH_BASE
+        chunk = data[seg.data_offset:min(seg.data_end, info['container_size'])]
+        image[start:start + len(chunk)] = chunk
+        if len(chunk) < seg.length:
+            missing.append((index, seg.flash_start + len(chunk), seg.flash_end))
+
+    if "FGBL" in target.blocks:
+        boot = as11_bootloader(as11_boot_id(image))
+        if boot:
+            target = replace(target, layout=boot.layout)
+    block = replace(block, layout=target.layout)
+    for index, first, last in missing:
+        if first < block.flash_end and last > block.flash_start:
+            raise ValueError(f"cannot extract {block.code}: missing data in segment {index}")
+    return image, target, block
+
+
+def extract_firmware(data: bytes, info: dict, block: TargetRegion, base: bytes | None = None) -> bytes:
+    image, _, block = reconstruct_image(data, info, block, base)
+    start = block.full_image_offset
+    return bytes(image[start:start + block.size])
