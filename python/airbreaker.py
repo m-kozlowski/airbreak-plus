@@ -103,7 +103,7 @@ TOOL_ACTIONS = {
 SWD_ACTIONS = dict(check=("identify",), dump=("dump", FILE), flash=(FILE,), verify=("verify", FILE), reset=("reset run",))
 DEVICE_BUTTONS = (   # action, button text, tooltip
     ("check", "Check device", "Connects and reports the device identity."),
-    ("dump", "Dump backup", "Saves the complete firmware to the backup file."),
+    ("dump", "Dump backup", "Saves the accessible firmware to the backup file."),
     ("flash", "Flash", "Writes the selected region of the firmware file to the device."),
     ("verify", "Verify", "Compares the device flash with the firmware file."),
     ("reset", "Reset", "Restarts the device."),
@@ -182,11 +182,11 @@ def wrap_lines(text):
 
 
 def file_id(path):
-    """Identifies the contents of a file for the checklist: its real path and modification time; None when it
-    does not exist."""
+    """Track a file by its real path, size and modification time for the checklist."""
     try:
         path = os.path.realpath(path)
-        return path, os.stat(path).st_mtime_ns
+        info = os.stat(path)
+        return path, info.st_size, info.st_mtime_ns
     except (OSError, ValueError):
         return None
 
@@ -420,10 +420,11 @@ class App(tk.Tk):
         for key, text in STEPS:
             self.steps[key] = ttk.Label(checklist, text=text)
             self.steps[key].pack(side="left", padx=(0, 18))
+        self.air11_backup = None  # file_id() of the last Air11 dump made in this window
         self.flashed = None    # file_id() of the image last flashed from this window
         self.built = None      # platform, effective option arguments and input identity of the last build
-        self.kind = None       # "build" or "flash" for the running command, whose success updates the checklist
-        self.pending = None    # what self.built or self.flashed becomes when the running command succeeds
+        self.kind = None       # running command that affects the checklist
+        self.pending = None    # build key, dump destination or image identity captured at the start
 
         panes = ttk.PanedWindow(self, orient="vertical")   # top: options, bottom: patch firmware and log
         panes.pack(fill="both", expand=True, padx=8, pady=8)
@@ -877,6 +878,14 @@ class App(tk.Tk):
         values = self.shown()
         return values is None or self.preset_text(self.own_values(values)) != self.saved_text
 
+    def backup_warning(self):
+        path = self.backup.get().strip()
+        if not os.path.isfile(path):
+            return "No backup found at %s." % path
+        if self.platform.name == "air11" and (self.air11_backup is None or self.air11_backup != file_id(path)):
+            return "AirBreaker cannot confirm that %s is a backup of this device." % path
+        return ""
+
     def update_steps(self):
         """Ticks the checklist from what exists on disk and what this window has done."""
         if self.loading or not hasattr(self, "backup"):
@@ -884,7 +893,7 @@ class App(tk.Tk):
         done = {
             "patch": self.built is not None and os.path.isfile(self.outfile.get().strip())
                      and self.built == self.build_key(),
-            "backup": os.path.isfile(self.backup.get().strip()),
+            "backup": not self.backup_warning(),
             "flash": self.flashed is not None and self.flashed == file_id(self.outfile.get().strip()),
         }
         for key, text in STEPS:
@@ -1210,8 +1219,7 @@ class App(tk.Tk):
         return False
 
     def run(self, title, command, done, kind=None, flashing=False, env=None):
-        """Runs a command with its output in the log; one at a time, all action buttons disabled meanwhile.
-        kind is "build" or "flash" when its success updates the checklist with self.pending."""
+        """Run one command at a time with its output in the log and action buttons disabled."""
         self.append("=== %s ===" % title)
         self.done, self.hints, self.kind = done, [], kind
         try:
@@ -1462,16 +1470,17 @@ class App(tk.Tk):
                 "device.\n\nOverwrite it?" % path, icon="warning", default="no"):
             return
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        self.run_device("dump", path, "Dumping device flash to %s" % path, "%s written" % path)
+        self.pending = path
+        self.run_device("dump", path, "Dumping device flash to %s" % path, "%s written" % path, kind="dump")
 
     def device_flash(self):
         path = self.flash_image()
         if not path:
             return
-        backup = self.backup.get().strip()
-        if not os.path.isfile(backup) and not messagebox.askyesno(
-                TITLE, "No backup found at %s.\n\nA dump of the device before flashing is the only way to restore "
-                "it. Flash anyway?" % backup, icon="warning", default="no"):
+        warning = self.backup_warning()
+        if warning and not messagebox.askyesno(
+                TITLE, warning + "\n\nKeep a backup of this device for recovery. Flash anyway?",
+                icon="warning", default="no"):
             return
         region = self.region_var.get()
         risk = ("An interrupted bootloader write leaves a device that only SWD can recover. "
@@ -1532,6 +1541,8 @@ class App(tk.Tk):
         if code == 0:
             if self.kind == "build":
                 self.built = self.pending
+            elif self.kind == "dump" and self.platform.name == "air11":
+                self.air11_backup = file_id(self.pending)
             elif self.kind == "flash":
                 self.flashed = self.pending
             self.append("=== Done: %s ===" % self.done, "pass")
