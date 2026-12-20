@@ -90,7 +90,7 @@ from lib.as11_firmware import (  # noqa: E402
 from lib.as11_openfgbl import OpenFgblPolicy  # noqa: E402
 from lib.as11_ota import (  # noqa: E402
     FORMAT_0005, MAGIC, PACIFIC_FG, TARGETS, TargetRegion, build_0005, extract_firmware,
-    parse_container, reconstruct_image, regions_in_payload, target_for_container,
+    parse_container, reconstruct_image, regions_in_payload, target_for_container, validate_segment_table,
 )
 from lib.as11_patch_versions import (  # noqa: E402
     AS11_FGBL_PATCH_VERSIONS,
@@ -570,13 +570,13 @@ def resolve_descriptor_fingerprints(
 
 
 def container_payload(data: bytes, info: dict) -> CheckedPayload:
+    if info["file_size"] < info["container_size"]:
+        raise ValueError(f"incomplete OTA container, missing {info['container_size'] - info['file_size']} bytes")
     if info["component"] != PACIFIC_FG:
         raise ValueError(f"unsupported OTA component {info['component']!r}")
     target = target_for_container(info)
     if target is None:
         raise ValueError(f"unknown OTA target {info['code']!r}")
-    if not info["segment_table_ok"] or not info["segment_data_len_ok"]:
-        raise ValueError("cannot verify incomplete OTA segments")
     return check_payload(extract_firmware(data, info, target), target)
 
 
@@ -1918,22 +1918,18 @@ def cmd_info(args) -> int:
 
 def cmd_extract(args) -> int:
     data, info = read_container(args.file)
-    if not info['magic_ok'] or not info['segment_table_ok']:
-        raise SystemExit('cannot extract: invalid or truncated container/segment table')
-    if info['segment_table_size'] + info['segment_data_expected_size'] != info['expected_payload_len']:
-        raise SystemExit('cannot extract: segment lengths do not match declared payload size')
+    if not info['magic_ok']:
+        raise SystemExit('cannot extract: invalid container magic')
     if any(paths_alias(args.output, path) for path in (args.file, args.base) if path):
         raise SystemExit('output must differ from the input container and base image')
-    for name in ('descriptor', 'payload'):
-        if name == 'payload' and info['file_size'] < info['container_size']:
-            print('Warning: incomplete container; payload CRC cannot be verified.', file=sys.stderr)
-            continue
-        if not info[name + '_crc_ok']:
-            print(f'Warning: {name} CRC mismatch; extracting unchanged bytes.', file=sys.stderr)
 
     if args.segment is not None:
         if args.base:
             raise SystemExit('--base applies to firmware reconstruction, not --segment')
+        try:
+            validate_segment_table(info)
+        except ValueError as exc:
+            raise SystemExit(f'cannot extract: {exc}') from exc
         if not 0 <= args.segment < info['segment_count']:
             raise SystemExit(f"segment index must be 0..{info['segment_count'] - 1}")
         seg = info['segments'][args.segment]
@@ -1964,6 +1960,13 @@ def cmd_extract(args) -> int:
                 continue
             result = verifier.check(name, payload[off:off + size])
             print(f"  {name}: {result}")
+
+    for name in ('descriptor', 'payload'):
+        if name == 'payload' and info['file_size'] < info['container_size']:
+            print('Warning: incomplete container; payload CRC cannot be verified.', file=sys.stderr)
+            continue
+        if not info[name + '_crc_ok']:
+            print(f'Warning: {name} CRC mismatch; extracting unchanged bytes.', file=sys.stderr)
     write_output(args.output, payload, overwrite=args.overwrite)
     print(f'Wrote {args.output} ({len(payload)} bytes; {label})')
     if info['trailing_size']:
@@ -2097,8 +2100,6 @@ def validate_container(data: bytes, info: dict, path: str, *, force: bool) -> Ch
     """Check a local OTA file before opening a transport."""
     if not info["magic_ok"]:
         raise SystemExit(f"{path}: bad magic {info['magic']!r}, expected {MAGIC!r}")
-    if info["file_size"] < info["container_size"]:
-        raise SystemExit(f"{path}: incomplete OTA container, missing {info['container_size'] - info['file_size']} bytes")
     try:
         checked = container_payload(data, info)
     except (ValueError, ImageError) as exc:
@@ -2111,9 +2112,6 @@ def validate_container(data: bytes, info: dict, path: str, *, force: bool) -> Ch
 
     if info["marker"] != 1:
         warn_or_fail(f"0005 descriptor marker={info['marker']} (verifier requires 1)")
-    if info["segment_data_size"] != checked.target.size:
-        warn_or_fail(f"0005 segment data totals {info['segment_data_size']} bytes, "
-                     f"but {checked.target.code} target size is {checked.target.size} bytes")
     if not info["payload_len_ok"]:
         warn_or_fail("descriptor rest length field doesn't match actual payload size")
     if not info["payload_crc_ok"]:

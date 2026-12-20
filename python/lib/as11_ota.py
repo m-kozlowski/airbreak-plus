@@ -166,6 +166,29 @@ def parse_segments(rest: bytes, count: int, *, table_offset: int) -> dict:
     }
 
 
+def validate_segment_table(info: dict, target: TargetRegion | None = None) -> None:
+    """Check the declared layout, even when only part of the file is available."""
+    if not info["segment_table_ok"]:
+        raise ValueError("invalid or truncated segment table")
+    if info["segment_table_size"] + info["segment_data_expected_size"] != info["expected_payload_len"]:
+        raise ValueError("segment lengths do not match declared payload size")
+    if target is None:
+        return
+
+    # Check destinations in address order, keeping indices and data in file order.
+    segments = info["segments"]
+    previous = None
+    for index in sorted(range(len(segments)), key=lambda i: segments[i].flash_start):
+        seg = segments[index]
+        if not seg.length:
+            raise ValueError(f"segment {index} has zero length")
+        if not target.flash_start <= seg.flash_start < seg.flash_end <= target.flash_end:
+            raise ValueError(f"segment {index} is outside {target.code}")
+        if previous is not None and seg.flash_start < segments[previous].flash_end:
+            raise ValueError(f"segment {index} overlaps segment {previous}")
+        previous = index
+
+
 def build_primary_header(*, fmt: bytes, component: str) -> bytes:
     hdr = bytearray(PRIMARY_SIZE)
     hdr[OFF_MAGIC:OFF_MAGIC + 4] = MAGIC
@@ -298,14 +321,13 @@ def reconstruct_image(data: bytes, info: dict, block: TargetRegion,
     target = target_for_container(info, base=base, layout=block.layout)
     if info['component'] != PACIFIC_FG or target is None:
         raise ValueError('firmware extraction requires a known PacificFG target; use --segment for raw data')
+    validate_segment_table(info, target)
     image = bytearray(base) if base is not None else bytearray(b'\xff' * AS11_FULL_IMAGE_SIZE)
     # A base supplies only the blocks outside the target. Gaps in the OTA stay erased.
     start = target.full_image_offset
     image[start:start + target.size] = b'\xff' * target.size
     missing = []
     for index, seg in enumerate(info['segments']):
-        if not target.flash_start <= seg.flash_start <= seg.flash_end <= target.flash_end:
-            raise ValueError(f"segment {index} is outside {target.code}")
         start = seg.flash_start - AS11_FLASH_BASE
         chunk = data[seg.data_offset:min(seg.data_end, info['container_size'])]
         image[start:start + len(chunk)] = chunk
