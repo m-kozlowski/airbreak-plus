@@ -1698,19 +1698,19 @@ def _run_service_command(client, args, service_flash, info=None) -> bool:
 
         target_region = service_flash.target
         bid = known_boot_id(client.info(timeout=args.timeout).fgbl_build_id)
-        enforced = bool(as11_bootloader(bid).signed_blocks)
+        boot = as11_bootloader(bid)
+        enforced = False
         apcx_key_digests = None
-        if openfgbl_version(bid) is not None and "FGBL" not in target_region.blocks:
+        if "FGBL" in target_region.blocks:
+            if boot.signed_blocks:
+                enforced = client.security_info(timeout=args.timeout).boot_signatures_enforced
+        else:
             security = client.security_info(timeout=args.timeout)
             enforced = security.apcx_signatures_required
-            if enforced is None:
-                raise SystemExit("OpenFGBL did not report its CONF/APPL signature policy")
+            if enforced is None and (boot.signed_blocks or openfgbl_version(bid) is not None):
+                raise SystemExit(f"{bid} did not report its CONF/APPL signature policy")
             if enforced:
                 apcx_key_digests = security.public_key_digests
-        elif enforced:
-            security = client.security_info(timeout=args.timeout)
-            enforced = (security.boot_signatures_enforced if "FGBL" in target_region.blocks
-                        else security.apcx_signatures_required)
         signatures = SignaturePolicy.ENFORCE
         if enforced is False and (
             "FGBL" not in target_region.blocks or service_flash.has_boot_signature_bypass()

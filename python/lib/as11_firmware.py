@@ -243,7 +243,7 @@ class Air11Integrity:
 
     @property
     def valid_signature(self) -> bool:
-        """OpenFGBL accepts either configured key independently for each region."""
+        """Each required CONF or APPL signature can match any trusted key."""
         if self.require_apcx_signature:
             return any(self.signatures.values())
         return not self.signature_errors and len(self.signatures) == 1 and all(self.signatures.values())
@@ -284,20 +284,19 @@ class Air11Verifier:
         if boot_id and self.boot is None:
             raise ImageError(f"unsupported Air11 bootloader ID {boot_id!r}")
         self.policy = None
-        self.require_apcx = False
-        if self.boot is OPENFGBL:
-            if apcx_key_digests is not None:
-                self.require_apcx = True
-            elif fgbl is not None:
-                self.policy = openfgbl_policy(fgbl)
-                self.require_apcx = bool(self.policy & OpenFgblPolicy.REQUIRE_APCX_SIGNATURES)
+        self.require_apcx = apcx_key_digests is not None
+        if not self.require_apcx and self.boot is OPENFGBL and fgbl is not None:
+            self.policy = openfgbl_policy(fgbl)
+            self.require_apcx = bool(self.policy & OpenFgblPolicy.REQUIRE_APCX_SIGNATURES)
         try:
             self._load_keys(fgbl, skf, apcx_key_digests)
         except (ImageError, OSError) as exc:
             self.key_errors.append(str(exc))
 
     def _load_keys(self, fgbl, skf, apcx_key_digests):
-        if self.require_apcx and apcx_key_digests is not None:
+        if apcx_key_digests is not None:
+            if not apcx_key_digests:
+                raise ImageError("CONF/APPL signature verification requires at least one key digest")
             # The SKF selects a file, but only the complete digest identifies a trusted key.
             paths = [(FGBL_KEY_DIR / f"{fgbl_skf(digest):08x}.pem", digest) for digest in apcx_key_digests]
         elif self.boot and not self.require_apcx:
