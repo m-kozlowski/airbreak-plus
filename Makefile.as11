@@ -306,7 +306,7 @@ else
 AS11_PATCH_INPUT := $(AS11_FIRMWARE)
 endif
 
-as11:
+as11: $(BUILD)/as11-flash-sram-writer.bin
 ifneq ($(OPENFGBL),1)
 	$(call as11_start_build,patching,'$(AS11_PATCHED)')
 endif
@@ -344,7 +344,7 @@ as11-openfgbl: $(OPENFGBL_BUILD)/openfgbl-image.bin
 
 # The selected dump may be older than the last build. Compare the composed
 # image so a change of input is picked up without repatching identical bytes.
-as11-openfgbl-full: $(OPENFGBL_BUILD)/openfgbl-image.bin
+as11-openfgbl-full: $(OPENFGBL_BUILD)/openfgbl-image.bin $(BUILD)/as11-flash-sram-writer.bin
 	$(call as11_start_build,CONF and APPL,'$(OPENFGBL_FULL)' $(if $(filter 1,$(OPENFGBL)),'$(AS11_PATCHED)'))
 	@set -e; \
 	tmp=$$(mktemp '$(OPENFGBL_FULL).XXXXXX'); \
