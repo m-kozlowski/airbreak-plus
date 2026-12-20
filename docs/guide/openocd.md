@@ -25,8 +25,8 @@ This is a convenience wrapper that runs `openocd -f interface/stlink.cfg -f tcl/
 ./run-ocd.sh airsense     # default, same as no argument
 ```
 
-`-c COMMAND` (repeatable) runs OpenOCD commands after the config instead of
-waiting for telnet, for example `./run-ocd.sh -c dump -c shutdown`.
+Use `-c COMMAND` once per command. OpenOCD runs the commands in order
+and exits after the last one.
 
 Or run OpenOCD directly:
 
@@ -57,7 +57,7 @@ You should see the OpenOCD prompt.
 Dump in one command, without an interactive prompt:
 
 ```
-./run-ocd.sh -c dump -c shutdown
+./run-ocd.sh -c dump
 ```
 
 Or type `dump` at the [OpenOCD prompt](#connect-to-openocd). Either way this creates `stm32.bin` in the working directory (exactly 1,048,576 bytes). Verify the size:

@@ -11,7 +11,7 @@ Requires the device to be [opened](disassembly.md) with a [programmer attached](
 
 With the programmer attached, from the repository root:
 ```
-./run-ocd.sh -c "flash_new build/stm32-patched.bin" -c shutdown
+./run-ocd.sh -c "flash_new build/stm32-patched.bin"
 ```
 
 Takes about 30 seconds. The device reboots automatically.
@@ -19,7 +19,7 @@ Takes about 30 seconds. The device reboots automatically.
 ### Restore original firmware
 
 ```
-./run-ocd.sh -c "flash_new stm32.bin" -c shutdown
+./run-ocd.sh -c "flash_new stm32.bin"
 ```
 
 ## Method 2: UART

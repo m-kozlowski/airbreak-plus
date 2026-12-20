@@ -1,6 +1,7 @@
 # Air11 Disassembly
 
-Opening an AirSense 11 or AirCurve 11 to reach the SWD programming footprint.
+Open the case only for SWD. Bluetooth and CAN work with the case
+closed. The main board stays in place throughout.
 
 ## Tools
 
@@ -60,8 +61,10 @@ ribbon connector. The board does not need to be removed for normal SWD access.
 
 ## Reassembly
 
-Reverse the steps. Seat the top cover before tightening the three top-cover
-screws, then reinstall the faceplate, side cover, SD cover, and air outlet.
+When you have finished over SWD, reverse the steps. Seat the top cover
+before you tighten the three top-cover screws, then refit the
+faceplate, side cover, SD cover and air outlet.
 
-Once the programming footprint is accessible, continue with
-[Connection](connection.md#swd).
+## Next
+
+[Connect the SWD programmer](connection.md#swd).

@@ -17,6 +17,8 @@ From there, continue with the quickstart for the target platform:
 - [Forward an SWD programmer into WSL2 (optional)](#forward-an-swd-programmer-into-wsl2-optional)
 - [Clone the repository](#clone-the-repository)
 - [Working between WSL and Windows](#working-between-wsl-and-windows)
+- [Bluetooth for Air11](#bluetooth-for-air11)
+- [Serial adapters](#serial-adapters)
 - [Next](#next)
 
 ## Install WSL2
@@ -53,7 +55,7 @@ Reopen the Ubuntu shell - the next launch brings up a fresh kernel and init.
 In Ubuntu:
 
 ```bash
-sudo apt install git make openocd python3-pip \
+sudo apt install git make openocd python3-pip python3-cryptography \
     gcc-arm-none-eabi binutils-arm-none-eabi telnet-ssl
 ```
 
@@ -92,12 +94,19 @@ platform guide.
 
 ## Clone the repository
 
+Clone the repository into a Windows folder, so that the tools in WSL,
+Windows Python and [AirBreaker](airbreaker.md#windows) all work on the
+same files. In Ubuntu, replace `YOUR_NAME` with your folder name under
+`C:\Users`:
+
 ```bash
-mkdir -p ~/git
-cd ~/git
+cd /mnt/c/Users/YOUR_NAME
 git clone https://github.com/m-kozlowski/airbreak-plus
 cd airbreak-plus
 ```
+
+The repository is then at `C:\Users\YOUR_NAME\airbreak-plus` in
+Windows.
 
 ## Working between WSL and Windows
 
@@ -118,6 +127,35 @@ explorer.exe .
 This opens Windows Explorer at the current WSL directory - handy for moving a
 firmware dump into the repository and retrieving generated files from
 `build/`.
+
+## Bluetooth for Air11
+
+WSL has no access to the computer's Bluetooth, so the Air11 Bluetooth
+commands run in Windows. Install [Python for Windows](https://www.python.org/downloads/windows/),
+then open PowerShell in the repository folder and install the
+Bluetooth packages:
+
+```powershell
+py -3 -m pip install bleak cryptography
+```
+
+In PowerShell, run the Bluetooth commands from the guides with `py -3`
+in place of `python3`, for example
+`py -3 python\as11_config.py devices scan`.
+
+## Serial adapters
+
+A serial adapter, such as an Air10 UART adapter or an Air11 SLCAN
+adapter, appears in Windows as a COM port. You can use it in either of
+two places:
+
+- In PowerShell, install `pyserial` with `py -3 -m pip install pyserial cryptography`
+  and run the commands with `py -3`, using the COM port, for example
+  `can:COM5` for Air11.
+- In Ubuntu, forward the adapter with `usbipd` as described in
+  [Forward an SWD programmer into WSL2](#forward-an-swd-programmer-into-wsl2-optional),
+  install `python3-serial` and use the Linux device name, such as
+  `/dev/ttyACM0`.
 
 ## Next
 

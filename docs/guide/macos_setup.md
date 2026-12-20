@@ -13,6 +13,7 @@ From there, continue with the quickstart for the target platform:
 
 - [Install Homebrew and toolchain](#install-homebrew-and-toolchain)
 - [Clone the repository](#clone-the-repository)
+- [Python packages](#python-packages)
 - [Next](#next)
 
 ## Install Homebrew and Toolchain
@@ -34,13 +35,6 @@ echo 'PATH="/opt/homebrew/opt/make/libexec/gnubin:$PATH"' >> ~/.zshrc
 source ~/.zshrc
 ```
 
-If you plan to use the serial interface, you will need to install pyserial from pip. Follow these directions to install pyserial in a virtual environment for your project:
-```zsh
-python3 -m venv venv # create a virtualenv for your airbreak-plus project
-source venv/bin/activate # activate the virtualenv
-python3 -m pip install pyserial # install pyserial
-```
-
 ## Clone the repository
 
 ```bash
@@ -49,6 +43,26 @@ cd ~/git
 git clone https://github.com/m-kozlowski/airbreak-plus
 cd airbreak-plus
 ```
+
+## Python packages
+
+The Python tools need a few packages, depending on what you connect
+to. Install them in a virtual environment in the repository root, and
+activate it in every terminal where you use Airbreak:
+
+```zsh
+python3 -m venv venv
+source venv/bin/activate
+```
+
+| Use | Command |
+|---|---|
+| Building Air11 firmware | `python3 -m pip install cryptography` |
+| Air11 over Bluetooth | `python3 -m pip install bleak cryptography` |
+| Air10 UART or an Air11 SLCAN adapter | `python3 -m pip install pyserial` |
+
+For the OpenOCD console, also install a Telnet client with
+`brew install telnet`.
 
 ## Next
 

@@ -139,7 +139,7 @@ python3 python/patch-airsense.py stm32.bin build/stm32-custom.bin PATCH \
 `--preset NAME` applies a saved set of options, such as `--preset plus`; other
 options on the command line override it.
 
-When building through Make, options can also be passed with `AIR10_PATCH_ARGS`,
+When building through `make`, options can also be passed with `AIR10_PATCH_ARGS`,
 or with `PATCH_ARGS` when `AIR10_PATCH_ARGS` is not set.
 See [patch options](../patch_options.md) for examples, saved preferences and
 user presets.

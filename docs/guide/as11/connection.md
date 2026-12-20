@@ -1,64 +1,116 @@
-# Air11 Connection
+# Air11 connections
 
-[Check the installed bootloader](flashing.md#check-the-installed-bootloader)
-before choosing a connection for the first installation. SWD connects a
-programmer directly to the board inside the case. If you already have an
-unmodified Air11 image, you can use a USB-CAN adapter or an
-[AirCANnect](https://github.com/m-kozlowski/aircannect) wireless bridge
-without opening the case.
+There are three ways to reach an Air11 from a computer. Bluetooth and
+CAN work with the case closed, while SWD needs it open.
 
-## SWD
+| Connection | What you need | What it is for |
+|---|---|---|
+| [Bluetooth](#bluetooth) | A computer with Bluetooth Low Energy | Checking the bootloader and installing later updates |
+| [CAN](#can) | A USB-CAN adapter and a pass-through cable | Backup and installation with bootloader 1.1.0, the fgbl-service extension or OpenFGBL |
+| [SWD](#swd) | An SWD programmer, a TC2050 cable and jumper wires | Backup and installation with any bootloader |
 
-### Hardware
+An [AirCANnect](https://github.com/m-kozlowski/aircannect) bridge can
+take the place of the USB-CAN adapter or of the computer's Bluetooth.
+It connects to the Air11 over CAN or Bluetooth and to the computer over
+the network, and the commands reach it as `tcp:HOST`.
 
-- an SWD programmer, such as ST-Link or WeAct MiniDebugger
-- a [TC2050-IDC](https://www.digikey.com/product-detail/en/TC2050-IDC/TC2050-IDC-ND/2605366)
-  cable or TC2050-IDC-NL probe
-- jumper wires matching the programmer header
+## Contents
 
-After [opening the device](disassembly.md), fit the TC2050 connector with its
-pin 1 marker aligned to pin 1 on the board footprint.
+- [Bluetooth](#bluetooth)
+- [CAN](#can)
+  - [CAN targets](#can-targets)
+- [SWD](#swd)
+  - [Hardware](#hardware)
+  - [Wiring](#wiring)
 
-### Programmer Wiring
+## Bluetooth
 
-Connect these TC2050 cable pins:
+Bluetooth needs the `bleak` and `cryptography` Python packages. On
+Debian or Ubuntu, install `python3-bleak` and `python3-cryptography`.
+On Windows and macOS, follow [Bluetooth on Windows](../wsl_setup.md#bluetooth-for-air11)
+or [Python packages on macOS](../macos_setup.md#python-packages).
 
-| TC2050 pin | Programmer signal | Use |
-|------------|-------------------|-----|
-| `1` | `VREF` | target-voltage sense for a genuine ST-Link |
-| `2` | `SWDIO` | required |
-| `4` | `SWCLK` | required |
-| `5` | `GND` | required |
-| `10` | `NRST` | required |
+Scan for nearby devices to find the Air11's address, then pair with
+it. The device shows a code that you enter when prompted. You only
+need to pair once, and you can give the device a short alias to use
+instead of its address:
 
-![TC2050 connector pinout](../../images/tc2050_pinout.jpg)
+```bash
+python3 python/as11_config.py devices scan
+python3 python/as11_config.py devices pair ADDRESS
+python3 python/as11_config.py devices alias ADDRESS bedroom
+```
 
-A genuine ST-Link/V2 uses pins `1`, `7`, `9`, `20`, and `15` respectively.
-Programmer clones use different header layouts; follow the signal names rather
-than copying the ST-Link/V2 pin numbers.
-
-Power the Air11 from its normal PSU. `VREF` senses the device voltage; it is not
-a power input. Do not connect a programmer power output to the Air11 board.
-
-The programmer-side ST-Link/V2 header and TC2050 cable orientation are shown in
-the [TC2050 wiring reference](../wiring.md#tc2050-ribbon-cable-pinout-top-view).
-
-Continue with [OpenOCD and Firmware Dump](openocd.md).
+The commands in these guides then reach the device with `-d ble:ADDRESS`
+or `-d ble:bedroom`. To check the bootloader, continue with
+[Quickstart step 1](quickstart.md#1-check-the-bootloader).
 
 ## CAN
 
-Keep the device powered by its normal PSU. Connect the USB-CAN adapter
-in parallel through a pass-through cable or use an AirCANnect bridge
-on the same CAN bus.
+The Air11's CAN bus runs through the power connector. A pass-through
+cable sits between the power supply and the device, so the device keeps
+its normal power while the USB-CAN adapter connects to the CAN pair.
+[CAN connection](../../as11/can_connection.md) shows the pinout, how to
+build the cable and which adapters are known to work.
 
-Connector pinout, cable construction, tested adapters, and the SocketCAN setup
-are documented in [Air11 CAN Connection](../../as11/can_connection.md).
+Serial (SLCAN) adapters also need the `pyserial` package, which is
+`python3-serial` on Debian and Ubuntu. On Windows and macOS, see
+[Serial adapters on Windows](../wsl_setup.md#serial-adapters) or
+[Python packages on macOS](../macos_setup.md#python-packages).
 
-| Connection | Device target |
-|------------|---------------|
-| serial SLCAN on Linux | `can:/dev/ttyACM0` or `can:/dev/ttyUSB0` |
-| serial SLCAN on Windows | `can:COM5` |
-| SocketCAN | `can:can0` |
-| AirCANnect | `tcp:HOST[:PORT]` |
+### CAN targets
 
-Once connected, continue with [Patching](patching.md).
+The commands in these guides use `TARGET` for the CAN connection.
+Replace it with the value for your adapter:
+
+| Connection | Target |
+|---|---|
+| SLCAN adapter on Linux | `can:/dev/ttyACM0` or `can:/dev/ttyUSB0` |
+| SLCAN adapter on Windows | `can:COM5` |
+| [SocketCAN](../../as11/can_connection.md#socketcan-example) | `can:can0` |
+| AirCANnect | `tcp:HOST` |
+
+With the adapter connected, continue with [CAN backup](service_dump.md).
+
+## SWD
+
+SWD connects a programmer directly to the processor on the main board.
+It works with every bootloader, but you need to
+[open the case](disassembly.md) to reach the programming footprint.
+
+### Hardware
+
+- an SWD programmer, such as a genuine ST-Link or a WeAct MiniDebugger
+- a [TC2050-IDC](https://www.digikey.com/product-detail/en/TC2050-IDC/TC2050-IDC-ND/2605366)
+  cable, or a TC2050-IDC-NL probe that you hold in place by hand
+- jumper wires to match the programmer's header
+
+### Wiring
+
+Fit the TC2050 connector to the footprint with its pin 1 marker on pin 1
+of the board. Then connect these cable pins to the programmer:
+
+| TC2050 pin | Programmer signal | Notes |
+|---|---|---|
+| `1` | `VREF` | Only for a genuine ST-Link, which uses it to sense the target voltage |
+| `2` | `SWDIO` | Required |
+| `4` | `SWCLK` | Required |
+| `5` | `GND` | Required |
+| `10` | `NRST` | Required |
+
+![TC2050 connector pinout](../../images/tc2050_pinout.jpg)
+
+On a genuine ST-Link/V2, these signals are on header pins `1`, `7`,
+`9`, `20` and `15`, as shown in the
+[ST-Link/V2 header](../../images/ST-LINK_V2_Official_Header.png). Clones
+use other layouts, so go by the signal names printed on your programmer.
+
+> [!WARNING]
+> **Power the Air11 from its own supply and never from the programmer.**
+> Many clone programmers supply power on their `VREF` or `3.3V` pin.
+> Connecting that pin to TC2050 pin 1 back-powers the Air11 board and can
+> damage the board or the programmer. Leave pin 1 unconnected unless
+> you use a genuine ST-Link.
+
+With the programmer connected, continue with
+[SWD with OpenOCD](openocd.md).

@@ -52,7 +52,7 @@ Connect SWD wires from programmer to the programming header.
 *Path B only.*
 
 ```
-./run-ocd.sh -c dump -c shutdown
+./run-ocd.sh -c dump
 ```
 
 To run several commands in one session instead, see [OpenOCD](openocd.md).
@@ -72,7 +72,7 @@ builds the image and flashes it, on Windows, Linux and WSL.
 
 OpenOCD (path B):
 ```
-./run-ocd.sh -c "flash_new build/stm32-patched.bin" -c shutdown
+./run-ocd.sh -c "flash_new build/stm32-patched.bin"
 ```
 
 UART (path A or B):
@@ -88,7 +88,7 @@ Hold **Home** + push knob for 3 seconds to enter clinical menu. All therapy mode
 
 OpenOCD:
 ```
-./run-ocd.sh -c "flash_new stm32.bin" -c shutdown
+./run-ocd.sh -c "flash_new stm32.bin"
 ```
 
 UART:

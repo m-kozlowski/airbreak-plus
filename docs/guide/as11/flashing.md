@@ -1,139 +1,158 @@
-# Air11 Flashing
+# Installing Air11 firmware
 
-Check whether this guide covers your bootloader before installing Airbreak.
-You can use Bluetooth (BLE) for [later updates](#ble).
+This page covers every way to install a firmware image on an Air11 and
+to put your original firmware back. For a first installation, the
+[Quickstart](quickstart.md) tells you which method to use. Run the
+commands from the repository root and replace `TARGET` with your
+[CAN target](connection.md#can-targets).
 
-## Check the installed bootloader
+## Contents
 
-Read `BootloaderIdentifier` while the application is running. Use
-[`as11_config get`](../../tools/as11_config.md#get) over any
-[supported Air11 connection](../../tools/as11_config.md#connection) or
-**Check device** in [AirBreaker](../airbreaker.md#flashing). Bluetooth
-needs no extra hardware, so you can check before buying an adapter or
-opening the case.
+- [Choose a method](#choose-a-method)
+- [SWD](#swd)
+- [Native CAN](#native-can)
+- [CAN in service mode](#can-in-service-mode)
+- [Bluetooth updates](#bluetooth-updates)
+- [Verify](#verify)
+- [Restoring the original firmware](#restoring-the-original-firmware)
 
-| Stock `BootloaderIdentifier` suffix | First Airbreak installation |
+## Choose a method
+
+The methods available depend on the bootloader on the device right now.
+After a CAN backup, that is the bootloader you installed for the backup,
+not the factory one.
+
+| Installed bootloader | Methods |
 |---|---|
-| `1.1.0.736edbdfd` | [CAN](#can) or [SWD](#swd). |
-| `2.1.0.8046cc2bd` | This guide does not cover first installation on this version. Do not install a patched image over CAN or SWD. |
+| Factory 1.1.0 | [Native CAN](#native-can) or [SWD](#swd) |
+| Factory 1.1.0 with the fgbl-service extension | [CAN in service mode](#can-in-service-mode) or [SWD](#swd) |
+| OpenFGBL | [CAN in service mode](#can-in-service-mode), or [SWD](#swd) with an image that contains OpenFGBL or no bootloader |
+| Factory 2.1.0, unprotected | [SWD](#swd), with an image built with `OPENFGBL=1` |
+| Factory 2.1.0, protected | [Factory-secured devices](factory_secured.md) |
 
-The stock 2.1.0 bootloader (`FGBL`) requires a ResMed-signed update to
-replace itself over CAN. It checks the signatures on the model definition
-(`CONF`) and application (`APPL`) after an update and at startup.
+The factory 2.1.0 bootloader checks ResMed's signatures on the model
+definition (`CONF`) and the application (`APPL`) and does not start a
+modified application. It also accepts a new
+bootloader over CAN only if ResMed signed it, so moving away from it
+always takes SWD. Over CAN, `as11_flash.py` refuses to send it a
+patched image.
 
-- **Over CAN**, `as11_flash` refuses the patched update. Do not override
-  that refusal with `--force`.
-- **Over SWD**, OpenOCD leaves a protected bootloader in place even when
-  you supply a full image. Even if OpenOCD verifies the write, the
-  bootloader refuses to start the application if either signature is invalid.
+Once Airbreak runs, later updates can also go over
+[Bluetooth](#bluetooth-updates). [AirBreaker](../airbreaker.md#flashing)
+can install over SWD, CAN and Bluetooth from a window.
 
 ## SWD
 
-For a first installation, [check the installed bootloader](#check-the-installed-bootloader)
-and [back up the firmware](openocd.md#dump-the-firmware). With the
-programmer attached, run this from the repository root.
+> [!WARNING]
+> **On a protected bootloader, follow [Factory-secured devices](factory_secured.md)
+> instead.** If OpenOCD reports `SECURITY: enabled` or `FGBL is protected`,
+> `flash_new` cannot reach the bootloader and writes only `CONF` and
+> `APPL`, which the factory 2.1.0 bootloader then refuses to start.
+
+[Connect the programmer](connection.md#swd) and write the image:
 
 ```bash
-./run-ocd.sh as11 -c "flash_new build/as11-patched.bin" -c shutdown
+./run-ocd.sh as11 -c "flash_new build/as11-patched.bin"
 ```
 
-OpenOCD verifies what it wrote, then resets the device.
+`flash_new` writes what the image contains. A full 2 MiB image replaces
+the bootloader too, while a backup without the bootloader updates only
+`CONF` and `APPL`. OpenOCD verifies the write and restarts the device.
+[Check the installation](#verify) before you
+[reassemble the device](disassembly.md#reassembly).
 
-## CAN
+## Native CAN
 
-For a first installation, use CAN or AirCANnect only if the
-[installed bootloader](#check-the-installed-bootloader) supports it.
-Leave the clinical menu and return the device to standby. The default
-update keeps the installed bootloader.
-Installing the [fgbl-service extension](features.md#fgbl-service) is a
-separate operation.
-
-For a serial SLCAN adapter:
+Native CAN uses the factory update mechanism, so the application has to
+be running. Use it with the factory 1.1.0 bootloader. Close the clinical
+menu, put the device in standby and send the image:
 
 ```bash
-python3 python/as11_flash.py flash \
-    -d can:/dev/ttyACM0 \
-    -f build/as11-patched.bin
+python3 python/as11_flash.py -d TARGET flash -f build/as11-patched.bin
 ```
 
-For SocketCAN:
+The tool checks the device before it sends anything. When the device
+accepts the update, the tool prints `MatchingFileUpgradeTriggered` and
+exits. The device then restarts and installs the update, which updates
+`CONF` and `APPL` and keeps the bootloader. Leave it powered until the
+home screen returns, then [check the installation](#verify).
+
+If the tool stops before sending, nothing on the device has changed:
+
+- `requires a valid signature` means the device has the factory 2.1.0
+  bootloader. Do not retry with `--force`. The device would install the
+  update and then refuse to start it. Use [SWD](#swd) instead.
+- `isn't in the compatibility presets` means the tool does not know the
+  application version on the device. Check the
+  [known versions](../../as11/ota_protocol.md#0005-compatibility-fingerprints) before going further.
+
+## CAN in service mode
+
+Service mode is part of the fgbl-service extension and of OpenFGBL. It
+writes flash directly, so it works even if the application does not
+start. If the application is running, put the device in standby. The
+command enters service mode by itself:
 
 ```bash
-python3 python/as11_flash.py flash \
-    -d can:can0 \
-    -f build/as11-patched.bin
+python3 python/as11_flash.py -d TARGET service flash -f build/as11-patched.bin
 ```
 
-The command uploads and verifies the image, then applies the update. The device
-reboots automatically.
+The service writes `CONF` and `APPL`, verifies them and restarts the
+device. [Check the installation](#verify) once the home screen returns.
+If the write fails, the device stays in service mode, and you can run
+the command again.
 
-Adapter setup and wiring are documented in
-[Air11 CAN Connection](../../as11/can_connection.md). The full command
-reference, including partial images and advanced apply modes, is in
-[as11_flash](../../tools/as11_flash.md).
+## Bluetooth updates
 
-## BLE
+Once Airbreak is installed, you can send later builds over Bluetooth to
+a [paired device](connection.md#bluetooth). The examples use the alias
+`bedroom`. There are two ways to authorize the update.
 
-Stock authenticated BLE updates require the device-specific OTA key, retrieved
-over SWD or through [fgbl-service](service_dump.md#optional-back-up-the-nor-chip-and-ota-key).
-After pairing the device, store the key with its alias:
+With the standard [remote access patches](features.md#remote-access),
+the paired device accepts an update without its update key:
+
+```bash
+python3 python/as11_flash.py -d ble:bedroom flash -f build/as11-patched.bin --apply-plain
+```
+
+Without those patches, the update has to be authenticated with the
+device's OTA key. Read the key over [SWD](openocd.md#back-up-the-nor-chip)
+or over [CAN](service_dump.md#back-up-the-nor-chip-and-ota-key), store it
+with the paired device once, and then update as usual:
 
 ```bash
 python3 python/as11_config.py devices ota-key bedroom --key-file ota-key.hex
+python3 python/as11_flash.py -d ble:bedroom flash -f build/as11-patched.bin
 ```
 
-Then flash with:
-
-```bash
-python3 python/as11_flash.py flash \
-    -d ble:bedroom \
-    -f build/as11-patched.bin
-```
-
-After `patch-rpc-permissions` has been installed, later BLE updates can use
-plain apply without the OTA key:
-
-```bash
-python3 python/as11_flash.py flash \
-    -d ble:bedroom \
-    -f build/as11-patched.bin \
-    --apply-plain
-```
-
-Pairing and device aliases are documented under
-[as11_config devices](../../tools/as11_config.md#devices). OTA-key handling is
-documented under
-[Retrieving the local OTA key](../../as11/ota_protocol.md#retrieving-the-local-ota-key).
+Either way, the device installs the update after it restarts. Then
+[check the installation](#verify).
 
 ## Verify
 
-After the reboot, open the clinical menu and confirm that the expected therapy
-modes and settings are available.
+After the restart, check a [feature](features.md) you included in the
+build. For the default build, hold two fingers on the home screen for
+three seconds to open the clinical menu. Under **Settings**, the
+[additional therapy modes](features.md#supported-therapy-modes) should be
+available.
 
-## Restoring the Original Image
+## Restoring the original firmware
 
-Use the backup you made before installing Airbreak, even if you used a
-different firmware file to build the patched image. A backup without
-the bootloader restores only the model definition and application.
-The installed bootloader stays in place.
+To restore the firmware you had before Airbreak, install your backup
+with the method for the installed bootloader, using its file name in
+place of `BACKUP`. A full backup also restores its bootloader when
+written over SWD to an unprotected device. A backup without the
+bootloader restores `CONF` and `APPL` only. For example, after a
+factory-secured installation, restoring `as11-apcx.bin` leaves OpenFGBL
+on the device, which then starts your original application.
 
-To restore it over SWD, with the programmer attached:
+| Method | Command |
+|---|---|
+| SWD | `./run-ocd.sh as11 -c "flash_new BACKUP"` |
+| CAN in service mode | `python3 python/as11_flash.py -d TARGET service flash -f BACKUP` |
+| Native CAN, factory 1.1.0 | `python3 python/as11_flash.py -d TARGET flash -f BACKUP` |
 
-```bash
-./run-ocd.sh as11 -c "flash_new /path/to/as11-original.bin" -c shutdown
-```
-
-If the device still starts normally, you can restore the firmware over CAN.
-This keeps the installed bootloader, including fgbl-service if present.
-
-```bash
-python3 python/as11_flash.py flash \
-    -d can:/dev/ttyACM0 \
-    -f /path/to/as11-original.bin
-```
-
-Leave the clinical menu and put the device in standby before applying the
-image. If CAN communication is unavailable, use SWD.
-
-Restoring the device's own backup does not require a settings reset.
-Firmware from another model may change or reset saved data.
+Service mode can restore a device whose application no longer starts.
+In that case, [enter service mode](service_dump.md#enter-service-mode)
+first. To choose other regions over CAN, see
+[firmware inputs](../../tools/as11_flash.md#firmware-inputs).
