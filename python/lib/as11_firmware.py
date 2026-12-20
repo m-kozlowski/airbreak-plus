@@ -17,6 +17,7 @@ import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from .as11_conf_discovery import discover_conf_global_count, discover_dataitem_layout
 from .as11_openfgbl import OpenFgblPolicy
@@ -104,6 +105,39 @@ def as11_bootloader(bid):
     if openfgbl_version(bid) is not None:
         return OPENFGBL
     return AS11_BOOTLOADERS.get(bid)
+
+
+@dataclass(frozen=True)
+class RunningBootloader:
+    """Bootloader state reported for one operation. None means unknown.
+
+    RPC reports FGBL protection at boot. The service reports live flash
+    protection and can identify trusted keys by their full digests.
+    """
+
+    source: Literal["rpc", "service"]
+    build_id: str | None = None
+    compatibility_id: str | None = None
+    boot_info_available: bool | None = None
+    security_enabled: bool | None = None
+    fgbl_secure: bool | None = None
+    primary_skf: int | None = None
+    public_key_digests: tuple[bytes, ...] | None = None
+    boot_signatures_enforced: bool | None = None
+    fgbl_signature_required: bool | None = None
+    apcx_signatures_required: bool | None = None
+    fgbl_replacement: tuple[str, str] | None = None  # OTA!0005, OTA!0006
+    ota0006_signature_policy: str = "unknown"
+    policy_error: str | None = None
+
+    @property
+    def bid(self) -> str:
+        """Use APPL's compatibility ID when the running build is unconfirmed."""
+        return (self.build_id or self.compatibility_id or "").removeprefix("SW04601.00.")
+
+    @property
+    def profile(self) -> Air11Bootloader | None:
+        return as11_bootloader(self.bid)
 
 
 def as11_has_fgbl(data):
