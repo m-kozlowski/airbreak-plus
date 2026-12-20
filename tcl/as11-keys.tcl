@@ -1,6 +1,6 @@
 # AirSense/AirCurve 11 SecurityData key reader for OpenOCD.
 #
-# Self-contained, read-only, and intentionally small:
+# Uses mrw and mmw from the STM32H7 target configuration.
 #   - reset-halt before touching SPI NOR
 #   - configure only SPI5 pins/peripheral known from firmware:
 #       SCK=PH6 MISO=PH7 MOSI=PF9 CS=PH5
@@ -23,15 +23,6 @@ namespace eval as11_keys {
     variable KEY_SLOTS 8
     variable OTA_INDEX 0
 
-    proc _mrw {addr} {
-        return [lindex [read_memory $addr 32 1] 0]
-    }
-
-    proc _rmw {addr clear set} {
-        set v [_mrw $addr]
-        mww $addr [expr {($v & ~$clear) | $set}]
-    }
-
     proc _halted {} {
         set t [target current]
         if {[$t curstate] ne "halted"} {
@@ -53,7 +44,7 @@ namespace eval as11_keys {
         variable SPI5
         set sr 0
         for {set i 0} {$i < 3000} {incr i} {
-            set sr [_mrw [expr {$SPI5 + 0x14}]]
+            set sr [::mrw [expr {$SPI5 + 0x14}]]
             if {($sr & $mask) != 0} {
                 return
             }
@@ -72,34 +63,34 @@ namespace eval as11_keys {
         _halted
 
         # GPIOFEN | GPIOHEN, then SPI5EN.
-        _rmw $RCC_AHB4ENR 0 0x000000A0
-        _rmw $RCC_APB2ENR 0 0x00100000
-        _mrw $RCC_AHB4ENR
-        _mrw $RCC_APB2ENR
+        ::mmw $RCC_AHB4ENR 0x000000A0 0
+        ::mmw $RCC_APB2ENR 0x00100000 0
+        ::mrw $RCC_AHB4ENR
+        ::mrw $RCC_APB2ENR
 
         # PF9 = SPI5_MOSI AF5, pull-down.
-        _rmw [expr {$GPIOF + 0x00}] 0x000C0000 0x00080000
-        _rmw [expr {$GPIOF + 0x04}] 0x00000200 0
-        _rmw [expr {$GPIOF + 0x08}] 0x000C0000 0x00040000
-        _rmw [expr {$GPIOF + 0x0C}] 0x000C0000 0x00080000
-        _rmw [expr {$GPIOF + 0x24}] 0x000000F0 0x00000050
+        ::mmw [expr {$GPIOF + 0x00}] 0x00080000 0x000C0000
+        ::mmw [expr {$GPIOF + 0x04}] 0 0x00000200
+        ::mmw [expr {$GPIOF + 0x08}] 0x00040000 0x000C0000
+        ::mmw [expr {$GPIOF + 0x0C}] 0x00080000 0x000C0000
+        ::mmw [expr {$GPIOF + 0x24}] 0x00000050 0x000000F0
 
         # PH6/PH7 = SPI5_SCK/MISO AF5, pull-down.
-        _rmw [expr {$GPIOH + 0x00}] 0x0000F000 0x0000A000
-        _rmw [expr {$GPIOH + 0x04}] 0x000000C0 0
-        _rmw [expr {$GPIOH + 0x08}] 0x0000F000 0x00005000
-        _rmw [expr {$GPIOH + 0x0C}] 0x0000F000 0x0000A000
-        _rmw [expr {$GPIOH + 0x20}] 0xFF000000 0x55000000
+        ::mmw [expr {$GPIOH + 0x00}] 0x0000A000 0x0000F000
+        ::mmw [expr {$GPIOH + 0x04}] 0 0x000000C0
+        ::mmw [expr {$GPIOH + 0x08}] 0x00005000 0x0000F000
+        ::mmw [expr {$GPIOH + 0x0C}] 0x0000A000 0x0000F000
+        ::mmw [expr {$GPIOH + 0x20}] 0x55000000 0xFF000000
 
         # PH5 = active-low CS GPIO output.
         _cs_high
-        _rmw [expr {$GPIOH + 0x00}] 0x00000C00 0x00000400
-        _rmw [expr {$GPIOH + 0x04}] 0x00000020 0
-        _rmw [expr {$GPIOH + 0x08}] 0x00000C00 0x00000C00
-        _rmw [expr {$GPIOH + 0x0C}] 0x00000C00 0
+        ::mmw [expr {$GPIOH + 0x00}] 0x00000400 0x00000C00
+        ::mmw [expr {$GPIOH + 0x04}] 0 0x00000020
+        ::mmw [expr {$GPIOH + 0x08}] 0x00000C00 0x00000C00
+        ::mmw [expr {$GPIOH + 0x0C}] 0 0x00000C00
 
         set bit 0x00100000
-        set v [_mrw $RCC_APB2RSTR]
+        set v [::mrw $RCC_APB2RSTR]
         mww $RCC_APB2RSTR [expr {$v | $bit}]
         mww $RCC_APB2RSTR [expr {$v & ~$bit}]
 
@@ -138,7 +129,7 @@ namespace eval as11_keys {
                     mww [expr {$SPI5 + 0x00}] 0x00001201
                 }
                 _wait 0x00000001 "RXP"
-                set rx [_mrw [expr {$SPI5 + 0x30}]]
+                set rx [::mrw [expr {$SPI5 + 0x30}]]
                 if {$wi != 0} {
                     for {set j 0} {$j < 4} {incr j} {
                         lappend out [expr {($rx >> ($j * 8)) & 0xff}]
@@ -208,7 +199,7 @@ namespace eval as11_keys {
             set _t [target current]
             if {[$_t curstate] ne "halted"} { halt }
             if {[llength [info commands freeze_iwdg]] != 0} {
-                catch {freeze_iwdg}
+                catch {freeze_iwdg 0}
             }
             _setup_spi5
 

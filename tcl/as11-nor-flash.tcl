@@ -12,10 +12,7 @@
 # Typical use:
 #   make as11-nor-sram-reader
 #   ./run-ocd.sh as11
-#   > source tcl/as11-nor-flash.tcl
 #   > as11_nor_dump as11-nor.bin
-
-source [file join [file dirname [info script]] binary.tcl]
 
 namespace eval as11_nor {
 
@@ -24,8 +21,6 @@ variable AS11_NOR_GPIOH_BASE   0x58021C00
 variable AS11_NOR_RCC_AHB4ENR  0x580244E0
 variable AS11_NOR_RCC_APB2ENR  0x580244F0
 variable AS11_NOR_RCC_APB2RSTR 0x58024498
-variable AS11_NOR_DBGMCU_CR    0x5C001004
-variable AS11_NOR_MPU_CTRL     0xE000ED94
 variable AS11_NOR_SPI5_BASE    0x40015000
 
 variable AS11_NOR_SIZE         0x01000000
@@ -54,33 +49,24 @@ variable AS11_NOR_STUB_PATH [file join \
     [file normalize [file join [file dirname [info script]] ..]] \
     build as11-nor-sram-reader.bin]
 
-proc _mrw {addr} {
-    return [lindex [read_memory $addr 32 1] 0]
-}
-
-proc _rmw {addr clear_mask set_bits} {
-    set value [_mrw $addr]
-    mww $addr [expr {($value & ~$clear_mask) | $set_bits}]
-}
-
 proc _enable_clocks {} {
     variable AS11_NOR_RCC_AHB4ENR
     variable AS11_NOR_RCC_APB2ENR
 
     # GPIOFEN bit 5, GPIOHEN bit 7, SPI5EN bit 20.
-    _rmw $AS11_NOR_RCC_AHB4ENR 0 0x000000A0
-    _rmw $AS11_NOR_RCC_APB2ENR 0 0x00100000
+    ::mmw $AS11_NOR_RCC_AHB4ENR 0x000000A0 0
+    ::mmw $AS11_NOR_RCC_APB2ENR 0x00100000 0
 
     # Read back to let the clock enables settle before peripheral accesses.
-    _mrw $AS11_NOR_RCC_AHB4ENR
-    _mrw $AS11_NOR_RCC_APB2ENR
+    ::mrw $AS11_NOR_RCC_AHB4ENR
+    ::mrw $AS11_NOR_RCC_APB2ENR
 }
 
 proc _reset_spi5 {} {
     variable AS11_NOR_RCC_APB2RSTR
 
     set reset_bit 0x00100000
-    set value [_mrw $AS11_NOR_RCC_APB2RSTR]
+    set value [::mrw $AS11_NOR_RCC_APB2RSTR]
     mww $AS11_NOR_RCC_APB2RSTR [expr {$value | $reset_bit}]
     mww $AS11_NOR_RCC_APB2RSTR [expr {$value & ~$reset_bit}]
 }
@@ -97,26 +83,26 @@ proc _config_gpio {} {
     variable AS11_NOR_AFRH
 
     # PF9 -> SPI5 MOSI, AF5.
-    _rmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_MODER}]   0x000C0000 0x00080000
-    _rmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_OTYPER}]  0x00000200 0x00000000
-    _rmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_OSPEEDR}] 0x000C0000 0x00040000
-    _rmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_PUPDR}]   0x000C0000 0x00080000
-    _rmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_AFRH}]    0x000000F0 0x00000050
+    ::mmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_MODER}]   0x00080000 0x000C0000
+    ::mmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_OTYPER}]  0x00000000 0x00000200
+    ::mmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_OSPEEDR}] 0x00040000 0x000C0000
+    ::mmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_PUPDR}]   0x00080000 0x000C0000
+    ::mmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_AFRH}]    0x00000050 0x000000F0
 
     # PH6/PH7 -> SPI5 SCK/MISO, AF5.
-    _rmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_MODER}]   0x0000F000 0x0000A000
-    _rmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_OTYPER}]  0x000000C0 0x00000000
-    _rmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_OSPEEDR}] 0x0000F000 0x00005000
-    _rmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_PUPDR}]   0x0000F000 0x0000A000
-    _rmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_AFRL}]    0xFF000000 0x55000000
+    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_MODER}]   0x0000A000 0x0000F000
+    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_OTYPER}]  0x00000000 0x000000C0
+    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_OSPEEDR}] 0x00005000 0x0000F000
+    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_PUPDR}]   0x0000A000 0x0000F000
+    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_AFRL}]    0x55000000 0xFF000000
 
     # PH5 -> push-pull GPIO output for active-low chip select. Set it high
     # before switching the pin to output mode.
     mww [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_BSRR}] 0x00000020
-    _rmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_MODER}]   0x00000C00 0x00000400
-    _rmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_OTYPER}]  0x00000020 0x00000000
-    _rmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_OSPEEDR}] 0x00000C00 0x00000C00
-    _rmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_PUPDR}]   0x00000C00 0x00000000
+    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_MODER}]   0x00000400 0x00000C00
+    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_OTYPER}]  0x00000000 0x00000020
+    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_OSPEEDR}] 0x00000C00 0x00000C00
+    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_PUPDR}]   0x00000000 0x00000C00
 }
 
 proc _config_spi5 {} {
@@ -137,43 +123,26 @@ proc _config_spi5 {} {
     mww [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_CFG2}] 0x04400000
     mww [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_CR2}]  0x00000000
 
-    set cfg2 [_mrw [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_CFG2}]]
+    set cfg2 [::mrw [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_CFG2}]]
     if {($cfg2 & 0x00400000) == 0} {
-        set cr1 [_mrw [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_CR1}]]
-        set sr [_mrw [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_SR}]]
+        set cr1 [::mrw [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_CR1}]]
+        set sr [::mrw [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_SR}]]
         error [format "SPI5 MASTER did not stick: CR1=0x%08X CFG2=0x%08X SR=0x%08X" $cr1 $cfg2 $sr]
     }
 }
 
 proc _prepare_hardware {} {
-    variable AS11_NOR_DBGMCU_CR
-    variable AS11_NOR_MPU_CTRL
     variable AS11_NOR_XPSR
 
     halt
-    # OpenOCD renamed xPSR to xpsr after 0.12.0.
-    set AS11_NOR_XPSR [expr {[catch {get_reg {xPSR}}] ? "xpsr" : "xPSR"}]
-
-    # Freeze IWDG1 while the core is halted between SRAM-reader chunks.
-    _rmw $AS11_NOR_DBGMCU_CR 0 0x00000010
-    # The reader executes from AXI SRAM. Disable any firmware MPU setup that
-    # could leave that SRAM region marked non-executable; reset restores state.
-    mww $AS11_NOR_MPU_CTRL 0
+    ::as11_freeze_iwdg_and_check_halt
+    set AS11_NOR_XPSR [::as11_sram::xpsr_name]
+    ::as11_sram::disable_mpu
     _enable_clocks
     _config_gpio
     _reset_spi5
     _config_spi5
     echo "Air11 NOR SPI5 ready: SCK=PH6 MISO=PH7 MOSI=PF9 CS=PH5"
-}
-
-proc _read_binary {path} {
-    set fh [open $path rb]
-    try {
-        fconfigure $fh -translation binary
-        read $fh
-    } finally {
-        close $fh
-    }
 }
 
 proc _load_stub {} {
@@ -186,13 +155,14 @@ proc _load_stub {} {
         error "SRAM reader stub not found: $AS11_NOR_STUB_PATH; run: make as11-nor-sram-reader"
     }
 
-    set data [_read_binary $AS11_NOR_STUB_PATH]
-    set stub_size [string bytelength $data]
+    set stub_size [file size $AS11_NOR_STUB_PATH]
     set stub_limit [expr {$AS11_NOR_STUB_BUFFER - $AS11_NOR_STUB_ADDR}]
     if {$stub_size <= 0 || $stub_size > $stub_limit} {
         error [format "invalid SRAM reader size: %d bytes, maximum %d" $stub_size $stub_limit]
     }
 
+    set data [::read_image_part $AS11_NOR_STUB_PATH 0 $stub_size]
+    if {[string bytelength $data] != $stub_size} {error "Short read from $AS11_NOR_STUB_PATH"}
     set bkpt [binary format H* "abbe"]
     set bkpt_off [string first $bkpt $data]
     if {$bkpt_off < 0} {
@@ -204,10 +174,6 @@ proc _load_stub {} {
 
     set AS11_NOR_STUB_DONE_PC [expr {$AS11_NOR_STUB_ADDR + $bkpt_off}]
     load_image $AS11_NOR_STUB_PATH $AS11_NOR_STUB_ADDR bin
-}
-
-proc _reader_pc {} {
-    return [dict get [get_reg -force {pc}] pc]
 }
 
 proc _run_stub {addr len} {
@@ -222,19 +188,8 @@ proc _run_stub {addr len} {
         error [format "stub read length out of range: %d, maximum %d" $len $AS11_NOR_STUB_BUFSIZE]
     }
 
-    # Start in Thread mode with an MSP-backed stack. This avoids carrying a
-    # Handler-mode IPSR into the blob when the firmware was halted in an ISR.
-    set_reg [list $AS11_NOR_XPSR 0x01000000 control 0 faultmask 0 basepri 0 \
-        msp $AS11_NOR_STUB_STACK psp $AS11_NOR_STUB_STACK sp $AS11_NOR_STUB_STACK \
-        primask 1 r0 $addr r1 $len r2 $AS11_NOR_STUB_BUFFER]
-    resume [expr {$AS11_NOR_STUB_ADDR | 1}]
-    wait_halt 10000
-
-    set pc [_reader_pc]
-    if {$pc != $AS11_NOR_STUB_DONE_PC && $pc != [expr {$AS11_NOR_STUB_DONE_PC + 2}]} {
-        error [format "SRAM reader stopped unexpectedly at pc=0x%08X, expected BKPT at 0x%08X" $pc $AS11_NOR_STUB_DONE_PC]
-    }
-    return $pc
+    ::as11_sram::run $AS11_NOR_XPSR $AS11_NOR_STUB_ADDR $AS11_NOR_STUB_STACK $AS11_NOR_STUB_DONE_PC \
+        r0 $addr r1 $len r2 $AS11_NOR_STUB_BUFFER
 }
 
 proc _with_detail {message detail} {
@@ -254,33 +209,25 @@ proc _read_sram {chunk len pc} {
             # reader is still halted at the same breakpoint.
             echo "$failure. Retrying in 1 s..."
             sleep 1000
-            if {[catch {
-                set target [target current]
-                $target arp_poll
-                set state [$target curstate]
-                if {$state eq "halted"} {set current [_reader_pc]}
-            } detail]} {
+            if {[catch {::as11_check_halt 0} detail options]} {
                 set failure [_with_detail "$context: target check failed" $detail]
+                if {[dict get $options -errorcode] ne "AS11 TRANSPORT"} {error $failure}
                 continue
             }
-            if {$state ne "halted"} {
-                error "$context: target is $state, expected halted"
+            if {[catch {dict get [get_reg -force {pc}] pc} current]} {
+                set failure [_with_detail "$context: reader PC check failed" $current]
+                continue
             }
             if {$current != $pc} {
                 error [format "%s: reader PC changed from 0x%08X to 0x%08X" $context $pc $current]
             }
         }
 
-        set tmp [file tempfile]
-        try {
-            if {[catch {dump_image $tmp $AS11_NOR_STUB_BUFFER $len} detail]} {
-                set failure [_with_detail "$context: dump_image failed" $detail]
-                continue
-            }
-            return [_read_binary $tmp]
-        } finally {
-            file delete $tmp
+        if {![catch {::as11_read_target_bytes $AS11_NOR_STUB_BUFFER $len} detail options]} {
+            return $detail
         }
+        if {[dict get $options -errorcode] ne "AS11 TRANSPORT"} {error [_with_detail $context $detail]}
+        set failure [_with_detail "$context: dump_image failed" $detail]
     }
     error $failure
 }
@@ -291,12 +238,7 @@ proc _read_chunk {addr len} {
         error [_with_detail "$chunk: SRAM reader failed" $pc]
     }
 
-    set data [_read_sram $chunk $len $pc]
-    set size [string bytelength $data]
-    if {$size != $len} {
-        error [format "%s: got %d bytes, expected %d" $chunk $size $len]
-    }
-    return $data
+    _read_sram $chunk $len $pc
 }
 
 proc _write_dump {outfile t0} {
