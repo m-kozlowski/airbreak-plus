@@ -100,7 +100,7 @@ TOOL_ACTIONS = {
                     more=(("Dump NOR", "nor.bin", "as11_flash.py", "service", "read-nor", FILE, "--enter"),)),
 }
 # SWD actions: a Tcl command of the platform's OpenOCD configuration; Flash puts the region's command before the file.
-SWD_ACTIONS = dict(check=(), dump=("dump", FILE), flash=(FILE,), verify=("verify", FILE), reset=("reset run",))
+SWD_ACTIONS = dict(check=("identify",), dump=("dump", FILE), flash=(FILE,), verify=("verify", FILE), reset=("reset run",))
 DEVICE_BUTTONS = (   # action, button text, tooltip
     ("check", "Check device", "Connects and reports the device identity."),
     ("dump", "Dump backup", "Saves the complete firmware to the backup file."),
@@ -1417,8 +1417,7 @@ class App(tk.Tk):
             return wrap_lines("%s Not available over %s." % (tip, self.link_text()))
         path = FILE_NAMES.get(action)
         if self.mode() == "swd":
-            words = self.swd_words(action, path)
-            runs = "OpenOCD: " + (" ".join(words) if words else "connect only")
+            runs = "OpenOCD: " + " ".join(self.swd_words(action, path))
         else:
             tool, args = self.tool_args(action, path)
             field = LINKS[self.link()]["field"]
@@ -1437,8 +1436,7 @@ class App(tk.Tk):
             if path is None:
                 return
         words = self.swd_words(action, path)
-        self.run_openocd("%s over %s" % (title, self.link_text()), [" ".join(words)] if words else [], done, kind,
-                         flashing)
+        self.run_openocd("%s over %s" % (title, self.link_text()), [" ".join(words)], done, kind, flashing)
 
     def run_tool(self, title, tool, args, done, kind=None, flashing=False):
         """Runs a Python tool of the repository with this window's interpreter on the selected connection."""

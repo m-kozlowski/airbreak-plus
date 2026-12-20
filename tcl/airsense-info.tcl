@@ -1,3 +1,10 @@
+proc identify {} {
+	set idcode [mrw 0xE0042000]
+	echo [format "DBGMCU_IDCODE: 0x%08X" $idcode]
+	echo [format "  DEV_ID: 0x%03X" [expr {$idcode & 0xFFF}]]
+	echo [format "  REV_ID: 0x%04X" [expr {($idcode >> 16) & 0xFFFF}]]
+}
+
 proc float_to_bytes {val} {
 	return [format "0x%s" [exec perl -e "print pack('f>', $val)" | xxd -p]]
 }

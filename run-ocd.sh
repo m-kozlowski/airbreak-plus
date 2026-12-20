@@ -34,7 +34,7 @@ while (( $# > 0 )); do
             ;;
         -c)
             (( $# >= 2 )) || { usage >&2; exit 2; }
-            commands+=(-c "$2")
+            commands+=("$2")
             shift 2
             ;;
         -h)
@@ -82,7 +82,14 @@ fi
 
 case "$interface" in
     stlink)
-        openocd_args=(-f interface/stlink.cfg)
+        openocd_args=(-f interface/stlink.cfg -c '
+            if {[adapter name] eq "hla"} {
+                transport select hla_swd
+            } elseif {[lsearch -exact [transport list] dapdirect_swd] >= 0} {
+                transport select dapdirect_swd
+            } else {
+                transport select swd
+            }')
         ;;
     jlink)
         openocd_args=(-f interface/jlink.cfg -c "transport select swd")
@@ -91,6 +98,30 @@ esac
 if [[ -n "$adapter_serial" ]]; then
     openocd_args+=(-c "adapter serial $adapter_serial")
 fi
-openocd_args+=(-f "tcl/${cfg}.cfg" "${commands[@]}")
+if (( ${#commands[@]} )); then
+    # A deferred command starts after all -c scripts. Guard shutdown inside
+    # the same Tcl script as well as commands passed with a separate -c.
+    openocd_args+=(-d1 -c '
+        proc run_ocd_check_pending {} {
+            if {[info exists ::run_ocd_batch] && [dict size $::run_ocd_batch]} {
+                error "[dict keys $::run_ocd_batch] must be the last command. OpenOCD exits automatically on success."
+            }
+        }
+        local proc shutdown {args} {
+            run_ocd_check_pending
+            upcall shutdown {*}$args
+        }
+        set ::run_ocd_batch {}')
+fi
+openocd_args+=(-f "tcl/${cfg}.cfg")
+for command in "${commands[@]}"; do
+    openocd_args+=(-c run_ocd_check_pending -c "$command")
+done
+if (( ${#commands[@]} )); then
+    # Deferred operations own shutdown so failures can keep a recovery console.
+    openocd_args+=(-c '
+        if {[dict size $::run_ocd_batch] == 0} {shutdown}
+        unset ::run_ocd_batch')
+fi
 
 openocd "${openocd_args[@]}"

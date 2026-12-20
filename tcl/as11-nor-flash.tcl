@@ -382,4 +382,6 @@ proc ::as11_nor_dump {outfile} {
     ::as11_nor::dump $outfile
 }
 
-echo "Loaded Air11 SPI5 NOR dumper. Run: as11_nor_dump <outfile>"
+if {![info exists ::run_ocd_batch]} {
+    echo "Loaded Air11 SPI5 NOR dumper. Run: as11_nor_dump <outfile>"
+}

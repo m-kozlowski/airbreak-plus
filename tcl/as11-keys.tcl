@@ -243,10 +243,12 @@ namespace eval as11_keys {
     }
 }
 
-if {[info level] == 0} {
-    as11_keys::help
-} else {
-    echo "[info script] loaded."
-    echo {    as11_keys::key to fetch OTA key}
-    echo {    as11_keys::help for instructions}
+if {![info exists ::run_ocd_batch]} {
+    if {[info level] == 0} {
+        as11_keys::help
+    } else {
+        echo "[info script] loaded."
+        echo {    as11_keys::key to fetch OTA key}
+        echo {    as11_keys::help for instructions}
+    }
 }

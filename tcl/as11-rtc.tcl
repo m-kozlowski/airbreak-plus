@@ -189,9 +189,11 @@ namespace eval rtc {
     }
 }
 
-if {[info level] == 0} {
-    echo [rtc::help]
-} else {
-    echo "[info script] loaded."
-    echo {    rtc::help for instructions}
+if {![info exists ::run_ocd_batch]} {
+    if {[info level] == 0} {
+        echo [rtc::help]
+    } else {
+        echo "[info script] loaded."
+        echo {    rtc::help for instructions}
+    }
 }
