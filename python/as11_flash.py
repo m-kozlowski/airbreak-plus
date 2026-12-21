@@ -84,7 +84,7 @@ from as11_rpc import (  # noqa: E402
 )
 from resmed_credentials import load_all_credentials  # noqa: E402
 from lib.as11_firmware import (  # noqa: E402
-    AS11_APCX_BLOCKS, AS11_IMAGE_SIZES, FGBL_KEY_DIR, OPENFGBL, Air11Bootloader, Air11Integrity, Air11Verifier,
+    AS11_APCX_BLOCKS, AS11_IMAGE_SIZES, FGBL_KEY_DIR, OPENFGBL, Air11Integrity, Air11Verifier,
     RunningBootloader,
     as11_boot_id, as11_bootloader, as11_has_fgbl, as11_integrity_error, as11_layout_for_fgbl, as11_layout_for_image,
     as11_sign_block, as11_signature_valid, as11_standalone_block, fgbl_public_key_sha256, fgbl_skf,
@@ -160,6 +160,15 @@ class CheckedPayload:
             return self.checks
         bid = device.bid
         boot = device.profile
+        if boot is None:
+            if not device.apcx_signatures_required:
+                return self.checks
+            digests = device.public_key_digests or ()
+            if device.source == "rpc" and device.primary_skf is not None:
+                digests = (fg_security_digest(device.primary_skf),)
+            verifier = Air11Verifier(None, layout=self.target.layout, apcx_key_digests=digests)
+            return {name: replace(verifier.check(name, self.data[off:off + size]), boot_id=bid)
+                    for name, off, size in regions_in_payload(self.target)}
         skf = device.primary_skf if device.source == "rpc" else None
         apcx_key_digests = device.public_key_digests if device.apcx_signatures_required else None
         checks = {}
@@ -576,9 +585,6 @@ def resolve_descriptor_fingerprints(
     security = args.fg_security_fingerprint
     need_conf = target.conf_appl_compatibility_fingerprint_required
     need_fgbl = target.fgbl_appl_compatibility_fingerprint_required
-    if (need_conf and conf_appl == 0) or (need_fgbl and fgbl_appl == 0):
-        raise SystemExit(f"{target.code} requires nonzero compatibility fingerprints")
-
     preset_name = args.fingerprint_preset or "auto"
     preset = COMPATIBILITY_FINGERPRINT_PRESETS.get(preset_name, {})
     need_preset = (need_conf and conf_appl is None) or (need_fgbl and fgbl_appl is None)
@@ -589,13 +595,13 @@ def resolve_descriptor_fingerprints(
             return None
 
     if conf_appl is None:
-        conf_appl = preset.get("conf_appl_compatibility_fingerprint", 0)
+        conf_appl = preset.get("conf_appl_compatibility_fingerprint")
     if fgbl_appl is None:
-        fgbl_appl = preset.get("fgbl_appl_compatibility_fingerprint", 0)
+        fgbl_appl = preset.get("fgbl_appl_compatibility_fingerprint")
     missing = []
-    if need_conf and not conf_appl:
+    if need_conf and conf_appl is None:
         missing.append("--conf-appl-fingerprint")
-    if need_fgbl and not fgbl_appl:
+    if need_fgbl and fgbl_appl is None:
         missing.append("--fgbl-appl-fingerprint")
     if missing:
         known = ", ".join(sorted(COMPATIBILITY_FINGERPRINT_PRESETS))
@@ -615,7 +621,7 @@ def resolve_descriptor_fingerprints(
                 "could not resolve the device FG security fingerprint; "
                 "pass --fg-security-fingerprint explicitly")
         print(f"[auto] using FG security fingerprint 0x{security:08x} in descriptor")
-    return conf_appl, fgbl_appl, security or 0
+    return conf_appl or 0, fgbl_appl or 0, security or 0
 
 
 def container_payload(data: bytes, info: dict) -> CheckedPayload:
@@ -1043,11 +1049,11 @@ def phase_initiate(t: Transport, total: int) -> int:
     if not isinstance(result, dict):
         raise SystemExit(f"InitiateUpgrade: unexpected result {result!r}")
     raw_block = int(result.get("xferBlockSize", XFER_RAW_BYTES))
-    if raw_block <= 0 or raw_block > XFER_RAW_BYTES:
-        raise RuntimeError(f"device returned suspicious xferBlockSize={raw_block}")
+    if raw_block <= 0:
+        raise RuntimeError(f"device returned invalid xferBlockSize={raw_block}")
     if raw_block != XFER_RAW_BYTES:
         print(f"  device advertised xferBlockSize={raw_block}")
-    return raw_block
+    return min(raw_block, XFER_RAW_BYTES)
 
 
 def phase_stream(t: Transport, abc: bytes, raw_block: int) -> None:
@@ -1180,14 +1186,6 @@ def check_danger_ack(args, target: TargetRegion) -> None:
         "pass --include-bootloader to continue.")
 
 
-def require_known_bootloader(device: RunningBootloader) -> Air11Bootloader:
-    boot = device.profile
-    if boot is None:
-        identifier = device.build_id if device.build_id is not None else device.compatibility_id
-        raise SystemExit(f"cannot verify update for unknown device bootloader {identifier!r}")
-    return boot
-
-
 def openfgbl_replacement(policy: OpenFgblPolicy | None) -> tuple[str, str] | None:
     if policy is None:
         return None
@@ -1211,12 +1209,12 @@ def read_rpc_bootloader(t: Transport, update: OtaUpdate) -> RunningBootloader:
     device = rpc_bootloader_identity(t, identifier)
     if device.build_id:
         log.info("device reports %s (BootloaderIdentifier %s)", device.build_id, identifier)
-    boot = require_known_bootloader(device)
+    boot = device.profile
     target = update.payload.target
     replacing = "FGBL" in target.blocks
-    if replacing or (update.format == FORMAT_0006 and boot.accepts_ota0006):
+    if boot is None or replacing or (update.format == FORMAT_0006 and boot.accepts_ota0006):
         device = read_rpc_boot_info(t, device)
-    if boot is OPENFGBL:
+    if boot is OPENFGBL or boot is None:
         raw = fetch_firmware_value(t, "OpenFgblPolicy")
         if raw is None:
             return device
@@ -1232,7 +1230,7 @@ def read_rpc_bootloader(t: Transport, update: OtaUpdate) -> RunningBootloader:
             fgbl_replacement=openfgbl_replacement(policy),
             ota0006_signature_policy="required" if ota_signature else "not_required",
         )
-    if update.format == FORMAT_0005 and not replacing and (boot.signed_blocks or device.apcx_signatures_required):
+    if boot is not None and update.format == FORMAT_0005 and not replacing and (boot.signed_blocks or device.apcx_signatures_required):
         return read_rpc_boot_info(t, device)
     return device
 
@@ -1278,34 +1276,37 @@ def require_integrity(checks: dict[str, Air11Integrity], *, label: str, allow_cr
 
 def verify_fgbl_protection(device: RunningBootloader, image_id: str | None) -> None:
     """Check the incoming bootloader's secure-area handoff to APPL."""
-    protected = device.protection_active
-    if protected is False:
+    if device.security_enabled is False or device.fgbl_secure is False:
         return
-
-    running = as11_bootloader(device.bid)
     incoming = as11_bootloader(image_id)
     if incoming is None:
-        raise SystemExit(f"Cannot confirm secure-area handoff for {image_id or 'unknown bootloader'} "
-                         "while flash protection may be active")
-    if protected is None:
-        if not incoming.supports_secure_area_handoff and (running is None or running.supports_secure_area_handoff):
-            raise SystemExit(f"Cannot downgrade to FGBL {image_id} until the service confirms flash protection is off")
-        log.warning("Could not confirm flash protection is off before replacing FGBL")
+        log.warning("Cannot confirm secure-area handoff for %s while flash protection may be active",
+                    image_id or "unknown bootloader")
         return
-    if not incoming.supports_secure_area_handoff:
+    if incoming.supports_secure_area_handoff:
+        return
+    if device.fgbl_secure is True:
         raise SystemExit(f"FGBL {image_id} does not support secure-area handoff to APPL")
+    log.warning("FGBL %s has no secure-area handoff; device protection state is unknown", image_id)
 
 
 def verify_device_payload(device: RunningBootloader, checked: CheckedPayload, *,
                           allow_crc_mismatch: bool = False,
-                          signatures: SignaturePolicy = SignaturePolicy.ENFORCE) -> None:
+                          signatures: SignaturePolicy = SignaturePolicy.ENFORCE,
+                          defer_handoff: bool = False) -> None:
     target = checked.target
     bid = device.bid
     boot = device.profile
+    layout = TARGETS["FGCB"].layout if device.source == "service" or boot is None else boot.layout
     if "FGBL" in target.blocks:
         image_id = checked.checks["FGBL"].boot_id
-        verify_fgbl_protection(device, image_id)
-        if target.layout != boot.layout:
+        try:
+            verify_fgbl_protection(device, image_id)
+        except SystemExit as exc:
+            if not defer_handoff:
+                raise
+            log.warning("--force: %s (staging only)", exc)
+        if target.layout != layout:
             raise SystemExit(f"flash layout mismatch: device runs {bid}, image has {image_id}")
         if bid != image_id:
             log.warning("replacing FGBL %s with %s", bid, image_id)
@@ -1319,7 +1320,7 @@ def verify_device_payload(device: RunningBootloader, checked: CheckedPayload, *,
         if target.code == "FGBL" and requires_apcx:
             log.warning("FGBL %s requires signed CONF and APPL. The installed blocks cannot be verified "
                         "from an FGBL-only image.", image_id)
-    elif any(target.layout[name] != boot.layout[name] for name in target.blocks):
+    elif any(target.layout[name] != layout[name] for name in target.blocks):
         raise SystemExit(f"{target.code}: flash layout mismatch for device bootloader {bid}")
     require_integrity(checked.checks_for_device(device), label=target.code,
                       allow_crc_mismatch=allow_crc_mismatch, signatures=signatures)
@@ -1359,9 +1360,10 @@ def verify_openfgbl_ota(device: RunningBootloader, checked: CheckedPayload, *, f
 
 def verify_ota0006(device: RunningBootloader, result: Air11Integrity) -> None:
     """The running bootloader authenticates the file, including its own replacement."""
-    if not device.profile.accepts_ota0006:
+    boot = device.profile
+    if boot is not None and not boot.accepts_ota0006:
         raise SystemExit(f"FGBL {device.bid} does not accept OTA!0006")
-    if device.profile is OPENFGBL:
+    if boot is OPENFGBL or (boot is None and device.ota0006_signature_policy != "unknown"):
         if device.ota0006_signature_policy == "not_required":
             return
         if not result.matches_any_key:
@@ -1379,38 +1381,42 @@ def verify_ota0006(device: RunningBootloader, result: Air11Integrity) -> None:
         raise SystemExit(f"Invalid OTA!0006 signature for FGBL {device.bid} (SKF 0x{skf:08x}).")
 
 
-def verify_device_update(device: RunningBootloader, update: OtaUpdate, *, force: bool = False) -> None:
+def verify_device_update(device: RunningBootloader, update: OtaUpdate, *, force: bool = False,
+                         staging_only: bool = False) -> None:
     bid = device.bid
     boot = device.profile
     checked = update.payload
     target = checked.target
+    if boot is None and target.code != "FGBL" and device.apcx_signatures_required is None:
+        raise SystemExit(f"{bid} did not report its CONF/APPL signature policy")
     signatures = SignaturePolicy.ENFORCE
     if update.format == FORMAT_0006:
         verify_ota0006(device, update.info["container_check"])
-    elif "FGBL" in target.blocks and not boot.accepts_fgbl_ota0005:
+    elif "FGBL" in target.blocks and boot is not None and not boot.accepts_fgbl_ota0005:
         # Stock APPL can report the same BID and SKF for OpenFGBL and stock.
         if not force:
             raise SystemExit(f"FGBL {bid} does not accept {target.code} in OTA!0005")
         log.warning("--force: OpenFGBL unconfirmed. Stock FGBL %s does not accept %s in OTA!0005.",
                     bid, target.code)
-    if force and "FGBL" not in target.blocks and any(name in boot.signed_blocks for name in target.blocks):
+    if force and "FGBL" not in target.blocks and boot is not None and any(name in boot.signed_blocks for name in target.blocks):
         signatures = SignaturePolicy.WARN
-    verify_device_payload(device, checked, allow_crc_mismatch=force, signatures=signatures)
-    if boot is OPENFGBL:
+    verify_device_payload(device, checked, allow_crc_mismatch=force, signatures=signatures,
+                          defer_handoff=force and staging_only)
+    if boot is OPENFGBL or boot is None:
         verify_openfgbl_ota(device, checked, fmt=update.format, force=force)
-    elif update.format == FORMAT_0006 and target.code == "FGCB":
+    if update.format == FORMAT_0006 and target.code == "FGCB" and boot is not OPENFGBL:
         # Stock 2.1 verifies the installed application with the updater's own key.
         require_integrity(checked.apcx().checks_for_device(device), label=target.code, allow_crc_mismatch=force)
 
 
 def verify_service_update(device: RunningBootloader, checked: CheckedPayload, *, force: bool) -> None:
-    boot = require_known_bootloader(device)
+    boot = device.profile
     replacing = "FGBL" in checked.target.blocks
     if replacing:
-        enforced = device.boot_signatures_enforced if boot.signed_blocks else False
+        enforced = device.boot_signatures_enforced if boot is None or boot.signed_blocks else False
     else:
         enforced = device.apcx_signatures_required
-        if enforced is None and (boot.signed_blocks or boot is OPENFGBL):
+        if enforced is None and (boot is None or boot.signed_blocks or boot is OPENFGBL):
             raise SystemExit(f"{device.bid} did not report its CONF/APPL signature policy")
     signatures = SignaturePolicy.ENFORCE
     if enforced is False and (not replacing or checked.has_boot_signature_bypass()):
@@ -2252,8 +2258,6 @@ def apply_input(args) -> tuple[bytes, OtaUpdate | None]:
     if has_abc_file == has_hash:
         raise SystemExit("pass either an .abc file or --hash")
     if has_hash:
-        if args.force:
-            raise SystemExit("apply --force requires an .abc file")
         return parse_sha256_arg(args.hash, "--hash")[1], None
 
     update = validate_container(args.file, force=args.force)
@@ -2372,7 +2376,7 @@ def run_upload(args, update: OtaUpdate, *, apply_mode: ApplyMode) -> int:
     try:
         checked = update.payload
         device = read_rpc_bootloader(t, update)
-        verify_device_update(device, update, force=args.force)
+        verify_device_update(device, update, force=args.force, staging_only=apply_mode == APPLY_NONE)
         abc = update.abc
         if abc is None:
             abc = build_with_fingerprints(args, checked, transport=t, device=device)
@@ -2757,7 +2761,8 @@ def main(argv=None) -> int:
     _add_device_args(p_u, show_help=False)
     p_u.add_argument("file", help=".abc file to upload")
     _add_upload_args(p_u)
-    p_u.add_argument("--force", action="store_true", help=_FORCE_CONTAINER_HELP)
+    p_u.add_argument("--force", action="store_true", help=_FORCE_CONTAINER_HELP +
+                     " Without apply, also warn on secure-area handoff conflicts.")
     p_u.set_defaults(func=cmd_upload)
 
     # apply only

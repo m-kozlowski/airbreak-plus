@@ -120,6 +120,7 @@ Explicit values override the preset. For FGBL 2.1.0, also supply
 | `build`, `flash`, `upload`, `apply ABC` | Block CRC16 mismatch |
 | `flash`, `upload`, `apply ABC` | Bootloader replacement policy conflicts and CONF/APPL signature failures on application updates |
 | `upload`, `apply ABC` | Descriptor marker, rest length, CRC32 or local container signature check failures |
+| `upload` without apply | Secure-area handoff conflicts |
 
 `--force` applies to [local validation](resmed_image.md#validation) for
 one command. If the installed bootloader requires a `0006` signature,
