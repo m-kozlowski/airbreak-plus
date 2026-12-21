@@ -43,6 +43,7 @@ or stored BLE device otaKey.
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import hmac
 import io
@@ -84,12 +85,12 @@ from resmed_credentials import load_all_credentials  # noqa: E402
 from lib.as11_firmware import (  # noqa: E402
     AS11_IMAGE_SIZES, FGBL_KEY_DIR, OPENFGBL, Air11Bootloader, Air11Integrity, Air11Verifier, RunningBootloader,
     as11_boot_id, as11_bootloader, as11_has_fgbl, as11_integrity_error, as11_layout_for_fgbl, as11_layout_for_image,
-    as11_standalone_block, fgbl_public_key_sha256, fgbl_skf, load_fgbl_public_key,
-    openfgbl_policy, openfgbl_version,
+    as11_signature_valid, as11_standalone_block, fgbl_public_key_sha256, fgbl_skf,
+    load_as11_signing_key, load_fgbl_public_key, openfgbl_policy, openfgbl_version,
 )
 from lib.as11_openfgbl import OpenFgblPolicy  # noqa: E402
 from lib.as11_ota import (  # noqa: E402
-    FORMAT_0005, FORMAT_0006, MAGIC, PACIFIC_FG, TARGETS, TargetRegion, build_0005, extract_firmware,
+    FORMAT_0005, FORMAT_0006, MAGIC, PACIFIC_FG, TARGETS, TargetRegion, build_0005, build_0006, extract_firmware,
     parse_container, reconstruct_image, regions_in_payload, target_for_container, validate_segment_table,
 )
 from lib.as11_patch_versions import (  # noqa: E402
@@ -532,9 +533,10 @@ def resolve_descriptor_fingerprints(
     if (need_conf and conf_appl == 0) or (need_fgbl and fgbl_appl == 0):
         raise SystemExit(f"{target.code} requires nonzero compatibility fingerprints")
 
-    preset = COMPATIBILITY_FINGERPRINT_PRESETS.get(args.fingerprint_preset, {})
+    preset_name = args.fingerprint_preset or "auto"
+    preset = COMPATIBILITY_FINGERPRINT_PRESETS.get(preset_name, {})
     need_preset = (need_conf and conf_appl is None) or (need_fgbl and fgbl_appl is None)
-    if args.fingerprint_preset == "auto" and need_preset:
+    if preset_name == "auto" and need_preset:
         if device is not None:
             preset = detect_compatibility_fingerprints(transport, target, device.compatibility_id)
         elif getattr(args, "dry_run", False):
@@ -580,14 +582,18 @@ def container_payload(data: bytes, info: dict) -> CheckedPayload:
     return check_payload(extract_firmware(data, info, target), target)
 
 
-def check_container_signature(data: bytes, info: dict) -> Air11Integrity:
+def check_container_signature(data: bytes, info: dict, *, public_key=None) -> Air11Integrity:
     """Check the signed file bytes independently of the bootloader in the payload."""
     if len(data) < info["container_size"]:
         return Air11Integrity(None, None, True, {}, ("incomplete container",))
-    verifier = Air11Verifier(None)
     signed = data[info["signed_offset"]:info["container_size"]]
+    if public_key is not None:
+        skf = fgbl_skf(fgbl_public_key_sha256(public_key))
+        valid = as11_signature_valid(signed, info["signature"], public_key)
+        return Air11Integrity(None, None, True, {skf: valid})
+    verifier = Air11Verifier(None)
     signatures = verifier.verify_signature(signed, info["signature"])
-    return Air11Integrity(None, None, True, signatures, tuple(verifier.key_errors))
+    return Air11Integrity(None, None, True, signatures, tuple(verifier.key_errors), local_keys_only=True)
 
 
 def inspect_container(data: bytes) -> dict:
@@ -1327,8 +1333,41 @@ def prepare_payload(args, target: TargetRegion, *, signatures: SignaturePolicy =
     return checked
 
 
-def _build_container(args, checked: CheckedPayload, *, transport: Transport | None = None,
-                     device: RunningBootloader | None = None) -> bytes | None:
+def prepare_ota(args, target: TargetRegion) -> tuple[bytes, dict]:
+    if args.format == "0006":
+        if args.signing_key is None:
+            raise SystemExit("--format 0006 requires --signing-key")
+        if any(value is not None for value in (
+                args.fingerprint_preset, args.conf_appl_compatibility_fingerprint,
+                args.fgbl_appl_compatibility_fingerprint, args.fg_security_fingerprint)):
+            raise SystemExit("fingerprint options apply only to --format 0005")
+    elif args.signing_key is not None:
+        raise SystemExit("--signing-key requires --format 0006")
+
+    output = args.output
+    if any(paths_alias(output, path) for _, path, _ in firmware_sources(args)):
+        raise SystemExit("output must differ from the input firmware")
+    signing_key = None
+    if args.signing_key is not None:
+        if paths_alias(output, args.signing_key):
+            raise SystemExit("output must differ from the signing key")
+        prompt = getpass.getpass if sys.stdin and sys.stdin.isatty() else None
+        signing_key = load_as11_signing_key(args.signing_key, password_prompt=prompt)
+    checked = prepare_payload(args, target)
+    if args.format == "0006":
+        abc = build_0006(checked.target, checked.data, signing_key=signing_key)
+    else:
+        abc = build_with_fingerprints(args, checked)
+    info = parse_container(abc)
+    if info["format"] == FORMAT_0006:
+        info["container_check"] = check_container_signature(abc, info, public_key=signing_key.public_key())
+        if not info["container_check"].matches_any_key:
+            raise SystemExit("Invalid OTA!0006 container signature for the supplied signing key.")
+    return abc, info
+
+
+def build_with_fingerprints(args, checked: CheckedPayload, *, transport: Transport | None = None,
+                            device: RunningBootloader | None = None) -> bytes | None:
     fingerprints = resolve_descriptor_fingerprints(args, checked.target, transport=transport, device=device)
     if fingerprints is None:
         return None
@@ -1911,16 +1950,16 @@ def _service_write(client, target: int, target_name: str,
 
 def cmd_build(args) -> int:
     target = resolve_target_from_args(args)
-    checked = prepare_payload(args, target)
+    abc, info = prepare_ota(args, target)
     if _explicit_device_spec(args) and args.fg_security_fingerprint is None:
-        log.warning("build runs offline and ignores the device selector. "
-                    "Defaulting to --fg-security-fingerprint 0.")
-    abc = _build_container(args, checked)
+        message = "build runs offline and ignores the device selector."
+        if args.format == "0005":
+            message += " Defaulting to --fg-security-fingerprint 0."
+        log.warning(message)
     out = Path(args.output)
     out.write_bytes(abc)
-    print(f"Wrote {out} ({len(abc)} bytes, format {FORMAT_0005.decode('ascii')}, "
-          f"target {target.code})")
-    print_info(parse_container(abc))
+    print(f"Wrote {out} ({len(abc)} bytes, format {args.format}, target {target.code})")
+    print_info(info)
     return 0
 
 
@@ -2177,7 +2216,7 @@ def run_upload(args, checked: CheckedPayload, *, apply_mode: ApplyMode, abc: byt
         device = read_rpc_bootloader(t, checked.target)
         verify_device_update(device, checked, force=args.force)
         if abc is None:
-            abc = _build_container(args, checked, transport=t, device=device)
+            abc = build_with_fingerprints(args, checked, transport=t, device=device)
             report_flash_container(args, checked.target, abc)
         return transfer_container(t, abc, **upload_kwargs)
     finally:
@@ -2204,7 +2243,7 @@ def cmd_flash(args) -> int:
     if not args.dry_run:
         return run_upload(args, checked, apply_mode=apply_mode)
 
-    abc = _build_container(args, checked)
+    abc = build_with_fingerprints(args, checked)
     if abc is None:
         print(f"Checked {target.code} input. Building the container needs device compatibility "
               "fingerprints or an explicit --fingerprint-preset.")
@@ -2234,14 +2273,13 @@ def _add_input_args(p: argparse.ArgumentParser) -> None:
 def _add_build_args(p: argparse.ArgumentParser) -> None:
     """Descriptor and image-validation options."""
     # 0005 descriptor knobs
-    p.add_argument("--fingerprint-preset", default="auto",
+    p.add_argument("--fingerprint-preset",
                    choices=(["auto"] +
                             sorted(COMPATIBILITY_FINGERPRINT_PRESETS) +
                             ["none"]),
-                   help="fill compatibility fingerprints from a known firmware "
-                        "preset (default: auto). With `auto`, `flash` queries "
-                        "the device's ApplicationIdentifier and matches it to "
-                        "the preset table; `build` requires an explicit version.")
+                   help="set 0005 compatibility fingerprints from a firmware version. "
+                        "The default auto detects the release during live flash. "
+                        "Offline builds except FGCB need a version or explicit fingerprints.")
     p.add_argument("--conf-appl-fingerprint", type=parse_u32,
                    dest="conf_appl_compatibility_fingerprint", metavar="U32",
                    help="override the CONF/APPL compatibility fingerprint")
@@ -2272,10 +2310,7 @@ def _add_upload_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--reset-settings", action="store_true",
                    help="send resetSettingsToDefault=true with plain ApplyUpgrade "
                         "(default sends false to preserve settings)")
-    p.add_argument("--key", metavar="HEX64",
-                   help="K_ota as 64 hex chars")
-    p.add_argument("--key-file", metavar="PATH",
-                   help="K_ota as a 32-byte binary file or a hex-text file")
+    _add_ota_key_args(p)
     p.add_argument("--verify-timeout", type=float, default=LONG_RPC_TIMEOUT,
                    metavar="SECONDS",
                    help=(f"timeout for CheckUpgradeFile and Apply* "
@@ -2284,6 +2319,11 @@ def _add_upload_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--dry-run", action="store_true",
                    help="validate the container and print the plan; "
                         "do not contact the device")
+
+
+def _add_ota_key_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--key", metavar="HEX64", help="device OTA key for HMAC authentication (64 hex digits)")
+    p.add_argument("--key-file", metavar="PATH", help="device OTA key for HMAC authentication (32 bytes or hex text)")
 
 
 def _add_apply_args(p: argparse.ArgumentParser) -> None:
@@ -2298,10 +2338,7 @@ def _add_apply_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--reset-settings", action="store_true",
                    help="send resetSettingsToDefault=true with plain ApplyUpgrade "
                         "(default sends false to preserve settings)")
-    p.add_argument("--key", metavar="HEX64",
-                   help="K_ota as 64 hex chars")
-    p.add_argument("--key-file", metavar="PATH",
-                   help="K_ota as a 32-byte binary file or a hex-text file")
+    _add_ota_key_args(p)
     p.add_argument("--authentication", metavar="HEX64",
                    help="precomputed ApplyAuthenticatedUpgrade authentication; "
                         "implies authenticated apply")
@@ -2517,6 +2554,10 @@ def main(argv=None) -> int:
     p_b = sub.add_parser("build", help="build an .abc container locally")
     _add_debug_arg(p_b)
     _add_input_args(p_b)
+    p_b.add_argument("--format", choices=("0005", "0006"), default="0005",
+                     help="OTA container format (default: 0005)")
+    p_b.add_argument("--signing-key", type=Path, metavar="PEM",
+                     help="RSA-4096 private key for --format 0006")
     p_b.add_argument("--block", metavar="NAME",
                      help="select CONF, APPL, APCX, FGBL, or FGCB from the "
                           "supplied firmware regions")

@@ -34,6 +34,7 @@ AS11_LAYOUT = {
 }
 AS11_BLOCK_NAMES = tuple(AS11_LAYOUT)
 AS11_APCX_BLOCKS = ("CONF", "APPL")
+AS11_SIGNATURE_SIZE = 512
 AS11_APCX_SIZE = AS11_FULL_IMAGE_SIZE - AS11_LAYOUT["CONF"][0]
 AS11_IMAGE_SIZES = (AS11_FULL_IMAGE_SIZE, AS11_APCX_SIZE)
 AS11_BID_SIZE = 0x20
@@ -252,15 +253,52 @@ def load_fgbl_public_key(path, *, expected_digest=None):
     return key
 
 
-def as11_signature_valid(data, signature, key):
-    """Verify a type 1 signature with one loaded RSA key."""
-    from cryptography.exceptions import InvalidSignature
+def load_as11_signing_key(path, *, password_prompt=None):
+    """Load an RSA-4096 private key for Air11 signatures."""
+    try:
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+    except ImportError as exc:
+        raise ImageError("Air11 signing requires the cryptography package") from exc
+
+    data = read_file(path)
+    try:
+        try:
+            key = serialization.load_pem_private_key(data, password=None)
+        except TypeError:
+            if password_prompt is None:
+                raise ImageError("encrypted signing key requires an interactive terminal")
+            password = password_prompt("Signing key passphrase: ").encode("utf-8")
+            key = serialization.load_pem_private_key(data, password=password)
+    except EOFError as exc:
+        raise ImageError("signing key passphrase was not provided") from exc
+    except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
+        raise ImageError(f"{path}: invalid PEM private key or incorrect passphrase") from exc
+    if not isinstance(key, rsa.RSAPrivateKey) or key.key_size != 4096:
+        raise ImageError(f"{path}: expected an RSA-4096 private key")
+    return key
+
+
+def _as11_pss_parameters():
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import padding
 
-    pss = padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=32)
+    sha256 = hashes.SHA256()
+    return padding.PSS(mgf=padding.MGF1(sha256), salt_length=32), sha256
+
+
+def as11_sign(data, key):
+    """Sign firmware or an OTA container with an Air11 signing key."""
+    return key.sign(data, *_as11_pss_parameters())
+
+
+def as11_signature_valid(data, signature, key):
+    """Verify a region or OTA signature with one loaded RSA key."""
+    from cryptography.exceptions import InvalidSignature
+
     try:
-        key.verify(signature, data, pss, hashes.SHA256())
+        key.verify(signature, data, *_as11_pss_parameters())
     except InvalidSignature:
         return False
     return True
@@ -274,6 +312,7 @@ class Air11Integrity:
     signatures: dict[int, bool]
     signature_errors: tuple[str, ...] = ()
     require_apcx_signature: bool = False
+    local_keys_only: bool = False
 
     @property
     def matches_any_key(self) -> bool:
@@ -302,9 +341,14 @@ class Air11Integrity:
             checks.append("RSA-PSS=absent")
         elif not self.signatures and not self.signature_errors:
             checks.append("RSA-PSS=present")
-        for skf, valid in self.signatures.items():
-            state = "ok" if valid else "invalid"
-            checks.append(f"RSA-PSS (SKF 0x{skf:08x})={state}")
+        if self.local_keys_only and self.signatures and not self.matches_any_key:
+            tried = ", ".join(f"0x{skf:08x}" for skf in self.signatures)
+            checks.append(f"RSA-PSS=unverified (no matching local key, tried SKF {tried})")
+        else:
+            mismatch = "no match" if self.local_keys_only else "invalid"
+            for skf, valid in self.signatures.items():
+                state = "ok" if valid else mismatch
+                checks.append(f"RSA-PSS (SKF 0x{skf:08x})={state}")
         for error in self.signature_errors:
             checks.append(f"RSA-PSS=not checked ({error})")
         return " ".join(checks)

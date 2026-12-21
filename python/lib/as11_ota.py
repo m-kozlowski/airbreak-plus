@@ -9,8 +9,8 @@ import struct
 from dataclasses import dataclass, field, replace
 
 from .as11_firmware import (
-    AS11_APCX_BLOCKS, AS11_BLOCK_NAMES, AS11_FLASH_BASE, AS11_FULL_IMAGE_SIZE, AS11_LAYOUT,
-    as11_boot_id, as11_bootloader, as11_has_fgbl, as11_layout_for_image,
+    AS11_APCX_BLOCKS, AS11_BLOCK_NAMES, AS11_FLASH_BASE, AS11_FULL_IMAGE_SIZE, AS11_LAYOUT, AS11_SIGNATURE_SIZE,
+    as11_boot_id, as11_bootloader, as11_has_fgbl, as11_layout_for_image, as11_sign, fgbl_skf,
 )
 
 
@@ -18,10 +18,13 @@ MAGIC = b"OTA!"
 FORMAT_0005 = b"0005"
 FORMAT_0006 = b"0006"
 PRIMARY_SIZE = 0x58
-DESCRIPTOR_SIZE_0005 = 0x50
+DESCRIPTOR_PREFIX = struct.Struct("<I4s56s")
+METADATA_0005 = struct.Struct("<II32s16x")
+DESCRIPTOR_SIZE_0005 = DESCRIPTOR_PREFIX.size + 0x10
 PAYLOAD_OFFSET_0005 = PRIMARY_SIZE + DESCRIPTOR_SIZE_0005
-DESCRIPTOR_OFFSET_0006 = PRIMARY_SIZE + 512
-PAYLOAD_OFFSET_0006 = DESCRIPTOR_OFFSET_0006 + 0x48
+DESCRIPTOR_SIZE_0006 = DESCRIPTOR_PREFIX.size + 0x08
+DESCRIPTOR_OFFSET_0006 = PRIMARY_SIZE + AS11_SIGNATURE_SIZE
+PAYLOAD_OFFSET_0006 = DESCRIPTOR_OFFSET_0006 + DESCRIPTOR_SIZE_0006
 SEGMENT_ENTRY = struct.Struct("<II")
 MAX_SEGMENTS = 255
 FLASH_WORD_SIZE = 32
@@ -257,12 +260,13 @@ def build_descriptor(target: TargetRegion, rest: bytes,
         raise ValueError(f"0005 segment count out of range: {segment_count}")
     if len(public_key_digest) != 32:
         raise ValueError("expected a 32-byte FGBL public-key digest")
+    fingerprints = conf_appl_compatibility_fingerprint, fgbl_appl_compatibility_fingerprint
+    for value in fingerprints:
+        if not 0 <= value <= 0xFFFFFFFF:
+            raise ValueError(f"u32 out of range: {value!r}")
+    metadata = METADATA_0005.pack(*fingerprints, public_key_digest)
     desc = bytearray(DESCRIPTOR_SIZE_0005)
-    put_u32(desc, 0x00, 1)
-    desc[0x04:0x08] = target.code.encode("ascii")
-    put_u32(desc, 0x08, conf_appl_compatibility_fingerprint)
-    put_u32(desc, 0x0C, fgbl_appl_compatibility_fingerprint)
-    desc[0x10:0x30] = public_key_digest
+    DESCRIPTOR_PREFIX.pack_into(desc, 0, 1, target.code.encode("ascii"), metadata)
     put_u32(desc, 0x40, len(rest))
     put_u32(desc, 0x44, crc32_final(rest))
     put_u32(desc, 0x48, segment_count)
@@ -286,6 +290,19 @@ def build_0005(target: TargetRegion, payload: bytes, *,
         segment_count=segment_count,
     )
     return primary + descriptor + rest
+
+
+def build_0006(target: TargetRegion, payload: bytes, *, signing_key) -> bytes:
+    """Sign the PacificFG descriptor and segments in file order."""
+    primary = build_primary_header(fmt=FORMAT_0006, component=PACIFIC_FG)
+    rest, count = build_segmented_payload(target, payload)
+    # OpenFGBL ignores the 56 opaque metadata bytes. Leave them zero.
+    prefix = DESCRIPTOR_PREFIX.pack(1, target.code.encode("ascii"), b"")
+    signed = prefix + struct.pack("<II", len(rest), count) + rest
+    signature = as11_sign(signed, signing_key)
+    if len(signature) != AS11_SIGNATURE_SIZE:
+        raise ValueError("OTA!0006 requires an RSA-4096 signing key")
+    return primary + signature + signed
 
 
 def target_for_container(info: dict, *, base=None, layout=AS11_LAYOUT) -> TargetRegion | None:
@@ -324,7 +341,8 @@ def parse_container(data: bytes) -> dict:
         raise ValueError(f"{fmt.decode('ascii')} container too short: {len(data)} bytes")
 
     descriptor = data[descriptor_offset:payload_offset]
-    exp_payload_len = get_u32(descriptor, 0x40)
+    marker, code, metadata = DESCRIPTOR_PREFIX.unpack_from(descriptor)
+    exp_payload_len = get_u32(descriptor, DESCRIPTOR_PREFIX.size)
     container_size = payload_offset + exp_payload_len
     # NOR file allocation can extend beyond the container's declared end.
     rest = data[payload_offset:container_size]
@@ -340,21 +358,22 @@ def parse_container(data: bytes) -> dict:
         "rest_size": len(rest),
         "container_size": container_size,
         "trailing_size": max(0, len(data) - container_size),
-        "code": descriptor[0x04:0x08].decode("ascii", "replace"),
-        "marker": get_u32(descriptor, 0x00),
+        "code": code.decode("ascii", "replace"),
+        "marker": marker,
         "payload_len_ok": len(data) == container_size,
         "expected_payload_len": exp_payload_len,
     }
     if fmt == FORMAT_0005:
+        conf_appl, fgbl_appl, key_digest = METADATA_0005.unpack(metadata)
         count = get_u32(descriptor, 0x48)
         exp_payload_crc = get_u32(descriptor, 0x44)
         exp_desc_crc = get_u32(descriptor, 0x4C)
         act_payload_crc = crc32_final(rest)
         act_desc_crc = crc32_final(primary + descriptor[:0x4C])
         info.update({
-            "conf_appl_compatibility_fingerprint": get_u32(descriptor, 0x08),
-            "fgbl_appl_compatibility_fingerprint": get_u32(descriptor, 0x0C),
-            "fg_security_fingerprint": get_u32(descriptor, 0x10),
+            "conf_appl_compatibility_fingerprint": conf_appl,
+            "fgbl_appl_compatibility_fingerprint": fgbl_appl,
+            "fg_security_fingerprint": fgbl_skf(key_digest),
             "payload_crc": act_payload_crc,
             "expected_payload_crc": exp_payload_crc,
             "payload_crc_ok": act_payload_crc == exp_payload_crc,
@@ -367,7 +386,7 @@ def parse_container(data: bytes) -> dict:
         info.update({
             "signature": data[PRIMARY_SIZE:descriptor_offset],
             "signed_offset": descriptor_offset,
-            "metadata": descriptor[0x08:0x40],
+            "metadata": metadata,
         })
     info.update(parse_segments(rest, count, table_offset=payload_offset))
     return info

@@ -90,6 +90,8 @@ Device options are accepted before or after the command.
 | Option | Commands | Meaning / default |
 |--------|----------|-------------------|
 | `-o`, `--output ABC` | `build` | Required output container path |
+| `--format {0005,0006}` | `build` | OTA container format. Default `0005` |
+| `--signing-key PEM` | `build` | RSA-4096 private key in PEM format. Required for `0006` |
 | `--save-abc PATH` | `flash` | Save the built container |
 | `--fingerprint-preset NAME` | `build`, `flash` | Compatibility preset from `build --help`. Default `auto` detects the installed release during live `flash` |
 | `--conf-appl-fingerprint U32` | `build`, `flash` | Override CONF/APPL compatibility fingerprint |
@@ -100,7 +102,8 @@ Device options are accepted before or after the command.
 | `--dry-run` | `flash`, `upload` | Validate inputs offline. Saving a container with `--save-abc` requires the same fingerprints as `build` |
 | `--verify-timeout SECONDS` | `flash`, `upload` | Verification and apply timeout (default `120`) |
 
-For offline builds other than FGCB, supply a preset or the
+Fingerprint options apply only to `0005`. For offline `0005` builds other
+than FGCB, supply a preset or the
 [required fingerprints](../as11/ota_protocol.md#0005-compatibility-fingerprints).
 Explicit values override the preset. For FGBL 2.1.0, also supply
 `--fg-security-fingerprint`.
@@ -154,11 +157,31 @@ as11_flash.py -d ble:as11 upload patched.abc --apply
 build INPUT_OPTIONS -o ABC [OPTIONS]
 ```
 
-Build a `0005` container offline from [firmware inputs](#firmware-inputs).
+Build a container offline from [firmware inputs](#firmware-inputs).
+The default format is `0005`. Uploading and applying a local file
+require `0005`.
 
 ```sh
 as11_flash.py build --full patched.bin --block fgcb -o full.abc
 ```
+
+To sign a `0006` container for OpenFGBL, use the private key matching
+one of its [public keys][openfgbl-keys]. For an encrypted PEM file,
+enter the passphrase at the terminal prompt.
+
+```sh
+as11_flash.py build --full as11.bin --format 0006 \
+    --signing-key owner-private.pem -o update.abc
+```
+
+`--format 0006` signs only the container. CONF and APPL keep their
+signatures from the input image.
+
+To verify a saved file with `info` or `extract`, save the public key as
+`keys/fgbl/<skf>.pem`. Use the eight lowercase hex digits of the SKF
+printed by `build`.
+
+[openfgbl-keys]: https://github.com/m-kozlowski/openFGBL/blob/v0.12.0/README.md#public-keys
 
 ### info
 
@@ -172,8 +195,12 @@ separately.
 
 For `0005`, show the compatibility fingerprints and container CRCs.
 For [`0006` PacificFG](../as11/ota_protocol.md#pacificfg-signed-container),
-show the signed metadata in hex and the container signature result for
-each public key in `keys/fgbl/`.
+show the signed metadata in hex and check the container signature
+against the public keys in `keys/fgbl/`.
+
+`not checked` gives the reason a check could not run. `unverified` means
+the host could not establish a match with the available keys. `invalid`
+means verification failed with a specific required key.
 
 ### extract
 
@@ -265,8 +292,8 @@ the requested blocks. Individual block options override `--full`.
 | `--apply`, `--apply-authenticated` | Authenticate the update with the device's OTA key |
 | `--apply-plain` | Apply without authentication |
 | `--reset-settings` | Restore default settings on plain apply (default off) |
-| `--key HEX64` | OTA signing key as 64 hex characters |
-| `--key-file PATH` | OTA signing key as 32 raw bytes or hex text |
+| `--key HEX64` | Device OTA key for HMAC authentication as 64 hex characters |
+| `--key-file PATH` | Device OTA key for HMAC authentication as 32 raw bytes or hex text |
 
 `--key` and `--key-file` are mutually exclusive. If omitted, the tool uses
 `$AS11_OTA_KEY`, then the stored BLE device `otaKey`.
