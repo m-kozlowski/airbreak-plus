@@ -185,10 +185,13 @@ the factory bootloader:
 make as11 OPENFGBL=1
 ```
 
+For the same build in [AirBreaker](../airbreaker.md#building-a-firmware-image),
+tick **Build with OpenFGBL** and untick the factory bootloader patches
+under **Miscellaneous**. The first build with OpenFGBL asks you to
+accept its [license](openfgbl.md#build).
+
 Over CAN or Bluetooth the installed bootloader stays as it is, so plain
-`make as11` is enough there. AirBreaker cannot build with OpenFGBL yet,
-so use the terminal for `OPENFGBL=1`. The first such build asks you to
-read and accept the [OpenFGBL license](openfgbl.md#build).
+`make as11` is enough there.
 
 The console shows one line for each patch, and `make.log` holds the
 full log of the last build. Add `V=1` to see the full log in the

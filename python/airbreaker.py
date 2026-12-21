@@ -22,13 +22,14 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter import font as tkfont
+from tkinter.scrolledtext import ScrolledText
 import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))   # <repo>/python
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "lib"))   # resmed_credentials imports its neighbours as the tools do
-from lib import patch_config, patch_options  # noqa: E402
+from lib import openfgbl_license, patch_config, patch_options  # noqa: E402
 
 TITLE = "AirBreaker"
 DEFAULT_PRESET = "airbreaker"
@@ -181,6 +182,42 @@ def wrap_lines(text):
     return textwrap.fill(text, 90)
 
 
+class LicenseDialog(simpledialog.Dialog):
+    def __init__(self, parent, title, summary, text):
+        self.summary, self.text = summary, text
+        super().__init__(parent, title)
+
+    def body(self, master):
+        ttk.Label(master, text=self.summary, justify="left", wraplength=480).pack(anchor="w", padx=8, pady=8)
+        ttk.Label(master, text="Do you accept the OpenFGBL License?").pack(anchor="w", padx=8, pady=4)
+        self.preview = ScrolledText(master, width=78, height=18, wrap="word")
+        self.preview.insert("1.0", self.text)
+        self.preview.configure(state="disabled")
+
+    def buttonbox(self):
+        buttons = ttk.Frame(self, padding=10)
+        buttons.pack(fill="x")
+        self.view = ttk.Button(buttons, text="View license", command=self.show_license)
+        self.view.pack(side="left")
+        ttk.Button(buttons, text="Cancel", command=self.cancel).pack(side="right")
+        ttk.Button(buttons, text="Accept", command=self.ok).pack(side="right", padx=6)
+        self.bind("<Escape>", self.cancel)
+
+    def show_license(self):
+        x, y = self.winfo_x(), self.winfo_y()
+        width, height = self.winfo_width(), self.winfo_height()
+        self.preview.pack(fill="both", expand=True, padx=8, pady=6)
+        self.view.state(["disabled"])
+        self.update_idletasks()
+        x -= (self.winfo_reqwidth() - width) // 2
+        y -= (self.winfo_reqheight() - height) // 2
+        self.geometry("+%d+%d" % (max(0, x), max(0, y)))
+        self.preview.focus_set()
+
+    def apply(self):
+        self.result = True
+
+
 def file_id(path):
     """Track a file by its real path, size and modification time for the checklist."""
     try:
@@ -300,12 +337,20 @@ def make_input(firmware):
     return path
 
 
-def make_command(target, path, options, verbose):
+def make_command(target, path, options, verbose, openfgbl=False):
     """Pass the form selection through the platform-specific Make variable, overriding its environment value."""
     # Make expands dollars before the recipe shell interprets the quoted arguments.
     arguments = shlex.join(options).replace("$", "$$")
     args = ["make", target["firmware"] + "=" + path, target["patch_args"] + "=" + arguments]
-    return tool_command(args + (["V=1"] if verbose else []) + [target["output"]])
+    if verbose:
+        args.append("V=1")
+    if openfgbl:
+        args += ["as11", "OPENFGBL=1", "AS11_PATCHED=" + target["output"]]
+        if use_wsl() and "OPENFGBL_ACCEPT_LICENSE" in os.environ:
+            args.append("OPENFGBL_ACCEPT_LICENSE=" + os.environ["OPENFGBL_ACCEPT_LICENSE"])
+    else:
+        args.append(target["output"])
+    return tool_command(args)
 
 
 WSL_TOOLS_HINT = "WSL needs openocd and lsusb (usbutils); see docs/guide/wsl_setup.md."
@@ -391,7 +436,7 @@ class App(tk.Tk):
         self.saved_text = None    # the preset file as last loaded or saved; None when it could not be read
         self.loading = False
         self.proc = None
-        self.done = ""          # log text when the running command succeeds
+        self.done = ""          # log text or next step when the running command succeeds
         self.flashing = False   # the running command writes the device flash: ask before stopping it
         self.in_wsl = False     # the running command runs in WSL, where stop_in_wsl() ends it
         self.hints = []         # LOG_HINTS matched by the running command's output
@@ -508,8 +553,8 @@ class App(tk.Tk):
         patch = ttk.LabelFrame(sections, text="Build firmware (make)", padding=8)
         patch.pack(side="left", fill="both", expand=True)
         patch.columnconfigure(1, weight=1)
-        self.infile = tk.StringVar(value=settings.get("input", ""))
-        self.outfile = tk.StringVar(value=self.output)   # the Makefile target; make keeps it in step with its inputs
+        self.infile = tk.StringVar()
+        self.outfile = tk.StringVar()
         self.verbose = tk.BooleanVar(value=self.settings.get("verbose", False))
         ttk.Label(patch, text="Input firmware:").grid(row=0, column=0, sticky="w", pady=(0, 4))
         ttk.Entry(patch, textvariable=self.infile).grid(row=0, column=1, sticky="we", padx=6, pady=(0, 4))
@@ -518,8 +563,16 @@ class App(tk.Tk):
         ttk.Label(patch, text="Output firmware:").grid(row=1, column=0, sticky="w", pady=(0, 4))
         ttk.Entry(patch, textvariable=self.outfile, state="readonly").grid(
             row=1, column=1, columnspan=2, sticky="we", padx=6, pady=(0, 4))
+        self.openfgbl = tk.BooleanVar()
+        self.openfgbl_box = ttk.Checkbutton(patch, text="Build with OpenFGBL", variable=self.openfgbl,
+                                           command=self.update_steps)
+        Tooltip(self.openfgbl_box, lambda: wrap_lines(
+            "Build a full image with OpenFGBL and the model definition and application from your backup. "
+            "Under Miscellaneous, untick the factory bootloader patches, including "
+            "'Add bootloader support for firmware dump and restore over CAN'."))
+        self.load_build_settings(settings)
         actions = ttk.Frame(patch)
-        actions.grid(row=2, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        actions.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
         self.patch_btn = ttk.Button(actions, text="Build", command=self.patch)
         self.patch_btn.pack(side="left")
         Tooltip(self.patch_btn, lambda: wrap_lines(
@@ -715,14 +768,23 @@ class App(tk.Tk):
         self.configure_platform(name)
         self.render_options()
         settings = self.platform_settings.get(self.platform.name, {})
-        self.infile.set(settings.get("input", ""))
-        self.outfile.set(self.output)
+        self.load_build_settings(settings)
         self.flash_file.set(settings.get("flash_file") or self.output)
         self.backup.set(settings.get("backup") or self.default_backup)
         self.load_link_settings(settings)
         self.built = self.flashed = None
         self.load_preset(settings.get("preset") or "")
         self.save_settings()
+
+    def load_build_settings(self, settings):
+        self.infile.set(settings.get("input", ""))
+        self.outfile.set(self.output)
+        if self.platform.name == "air11":
+            self.openfgbl.set(settings.get("openfgbl", False))
+            self.openfgbl_box.grid(row=2, column=1, columnspan=2, sticky="w", padx=6, pady=(4, 0))
+        else:
+            self.openfgbl.set(False)
+            self.openfgbl_box.grid_remove()
 
     def add_option(self, frame, patch):
         """A checkbox with the patch description, then one field per parameter."""
@@ -1117,6 +1179,8 @@ class App(tk.Tk):
             "ble_apply": self.ble_apply.get(), "ble_key": self.ble_key.get(),
             **{name: var.get() for name, var in self.fields.items()},
         }
+        if self.platform.name == "air11":
+            self.platform_settings["air11"]["openfgbl"] = self.openfgbl.get()
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
                 json.dump({"platform": self.platform.name,
@@ -1179,17 +1243,40 @@ class App(tk.Tk):
             if path is None:
                 messagebox.showerror(TITLE, "WSL cannot reach the repository folder %s." % REPO)
                 return
-        command = make_command(self.target, path, options, self.verbose.get())
-        self.pending = self.build_key(values)
-        self.run("Building %s from %s%s" % (self.target["output"], infile,
-                                             " (in WSL)" if use_wsl() else ""),
-                 command, "%s built" % self.target["output"], kind="build")
+        openfgbl = self.openfgbl.get()
+        command = make_command(self.target, path, options, self.verbose.get(), openfgbl)
+        key = self.build_key(values)
+
+        def build():
+            if openfgbl and not self.confirm_openfgbl_license():
+                return
+            self.pending = key
+            self.run("Building %s from %s%s" % (self.target["output"], infile,
+                                                 " (in WSL)" if use_wsl() else ""),
+                     command, "%s built" % self.target["output"], kind="build")
+
+        if openfgbl:
+            self.run("Preparing OpenFGBL", tool_command(["make", "checkout-openfgbl"]), build)
+        else:
+            build()
+
+    def confirm_openfgbl_license(self):
+        def confirm(title, summary, text):
+            return LicenseDialog(self, title, summary, text).result
+
+        try:
+            if openfgbl_license.check_license(os.path.join(REPO, "openfgbl"), confirm=confirm):
+                return True
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(TITLE, str(exc))
+        self.append("OpenFGBL build cancelled.", "warn")
+        return False
 
     def build_key(self, values=None):
         values = self.shown() if values is None else values
         if values is None:
             return None
-        return (self.platform.name, tuple(patch_config.option_args(self.platform, values)),
+        return (self.platform.name, self.openfgbl.get(), tuple(patch_config.option_args(self.platform, values)),
                 file_id(self.infile.get().strip()))
 
     def ensure_wsl_tools(self):
@@ -1547,7 +1634,10 @@ class App(tk.Tk):
 
     def finished(self):
         code = self.proc.wait()
-        if code == 0 and self.kind == "update":
+        next_step = None
+        if code == 0 and callable(self.done):
+            next_step = self.done
+        elif code == 0 and self.kind == "update":
             self.flashed = None
             self.append("=== %s ===" % self.done, "warn")
         elif code == 0:
@@ -1568,6 +1658,8 @@ class App(tk.Tk):
         self.update_device_buttons()
         self.stop_btn.config(state="disabled")
         self.update_steps()
+        if next_step:
+            next_step()
 
     def on_close(self):
         if not self.confirm_preset_change():

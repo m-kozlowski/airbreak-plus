@@ -75,16 +75,15 @@ endif
 endif
 
 ifeq ($(origin $(2)),file)
+.PHONY: checkout-$(1) update-$(1)
 $(2)_PIN := $$(shell git rev-parse --verify :./$$($(2)) 2>/dev/null)
 $(2)_HEAD := $$(shell test -e $$($(2))/.git && git -C $$($(2)) rev-parse HEAD || echo missing)
 ifneq ($$($(2)_PIN),$$($(2)_HEAD))
 $(2)_CHECKOUT := checkout-$(1)
-.PHONY: checkout-$(1)
 checkout-$(1):
 	@python3 python/lib/submodule.py checkout "$$($(2))" "$$($(2)_PIN)" $(2)
 endif
 
-.PHONY: update-$(1)
 update-$(1):
 	@python3 python/lib/submodule.py update "$$($(2))" "$$($(2)_PIN)" $(2)
 endif

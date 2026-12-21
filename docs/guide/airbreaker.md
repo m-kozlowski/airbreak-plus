@@ -163,6 +163,9 @@ bottom. You can drag the divider between them.
 - **Input firmware**: the original image.
 - **Output firmware**: `build/stm32-patched.bin` for Air10 or
   `build/as11-patched.bin` for Air11.
+- **Build with OpenFGBL** (Air11) includes [OpenFGBL](as11/openfgbl.md#build)
+  in a full image even if the backup has no bootloader. AirBreaker
+  remembers this choice separately from your patch preset.
 - **Build** runs Make with every patch and parameter as shown, through
   `AIR10_PATCH_ARGS` or `AIR11_PATCH_ARGS`, and does not save the preset. Make
   builds the payloads when needed and rebuilds the image only when the options
@@ -253,19 +256,23 @@ longer start, recovery requires SWD.
 
 ## Building a firmware image
 
-AirBreaker cannot build an Air11 image with OpenFGBL (`OPENFGBL=1`). For
-a device with the factory 2.1.0 bootloader, [build in the terminal](as11/patching.md#build).
-
 1. Select the platform, `air10` or `air11`.
 2. Tick the patches you want, starting from a saved preset or from
    **Based on** `plus` (Air10) if you like. Hover a patch to read what it does.
-3. Choose the **Input firmware** for that platform. If an Air11 input
-   contains OpenFGBL or has no bootloader, such as `as11-apcx.bin`, untick
-   **Add bootloader support for firmware dump and restore over CAN** under
-   **Miscellaneous**. Left ticked, it stops the build.
-4. Press **Build**. The first build compiles the payloads and can take a few
-   minutes. The log lists each patch as `[OK]`, `[SKIP]` or `[ERROR]` and ends
-   with `Done` and the output image path.
+3. Choose your backup as **Input firmware**.
+4. On Air11, tick **Build with OpenFGBL** to replace the bootloader in
+   the image. This is required for a first installation on a device with
+   the [factory 2.1.0 bootloader](as11/quickstart.md#1-check-the-bootloader).
+5. If the Air11 image you are building uses OpenFGBL or has no bootloader,
+   untick all factory bootloader patches under **Miscellaneous**.
+   **Add bootloader support for firmware dump and restore over CAN**
+   is on by default and stops the build if left ticked.
+6. Press **Build**. On the first OpenFGBL build, choose **View license**
+   to read the terms, then **Accept** to continue or **Cancel** to stop.
+
+The first build compiles the payloads and can take a few minutes. The
+log lists each patch as `[OK]`, `[SKIP]` or `[ERROR]` and ends with `Done`
+and the output image path.
 
 Press **Save** to keep the selection as a preset for later builds; building
 does not need one.

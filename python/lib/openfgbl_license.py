@@ -20,44 +20,57 @@ def license_link(path, pin):
     return str(path.resolve())
 
 
-def check_license(source, pin):
+def check_license(source, pin=None, *, confirm=None):
+    """Ask once per license, using the caller's dialog or the terminal."""
     path = Path(source) / "LICENSE"
     data = path.read_bytes()
     if not data.strip():
-        raise SystemExit(f"Empty OpenFGBL license: {path}")
+        raise ValueError(f"Empty OpenFGBL license: {path}")
     digest = hashlib.sha256(data).hexdigest()
     supplied = os.environ.get("OPENFGBL_ACCEPT_LICENSE")
     if supplied is not None:
         if supplied.lower() != digest:
-            raise SystemExit(f"OPENFGBL_ACCEPT_LICENSE does not match {path} (SHA-256 {digest})")
-        return
+            raise ValueError(f"OPENFGBL_ACCEPT_LICENSE does not match {path} (SHA-256 {digest})")
+        return True
     if ACCEPTED.is_file() and ACCEPTED.read_bytes().strip() == digest.encode("ascii"):
-        return
+        return True
 
-    text = data.decode("utf-8")
-    print(text.splitlines()[0].replace(", Version ", " "))
-    print("OpenFGBL is free to use, modify and distribute.")
-    print("Notice requirements apply to distribution, firmware sales and paid installation.")
-    print(f"\nFull license: {license_link(path, pin)}\n", flush=True)
-    if not sys.stdin.isatty():
-        raise SystemExit("OpenFGBL license acceptance required. To accept for this build, pass\n"
-                         f"OPENFGBL_ACCEPT_LICENSE={digest}")
+    text = data.decode("utf-8").replace("\r\n", "\n")
+    title = text.splitlines()[0].replace(", Version ", " ")
+    summary = ("OpenFGBL is free to use, modify and distribute.\n"
+               "Notice requirements apply to distribution, firmware sales and paid installation.")
+    if confirm is None:
+        print(title)
+        print(summary)
+        print(f"\nFull license: {license_link(path, pin)}\n", flush=True)
+        if not sys.stdin.isatty():
+            raise SystemExit("OpenFGBL license acceptance required. To accept for this build, pass\n"
+                             f"OPENFGBL_ACCEPT_LICENSE={digest}")
+        accepted = confirm_terminal(text)
+    else:
+        accepted = confirm(title, summary, text)
+    if not accepted:
+        return False
+    write_output(ACCEPTED, (digest + "\n").encode("ascii"), overwrite=True)
+    return True
 
+
+def confirm_terminal(text):
     while True:
         answer = input("Do you accept the OpenFGBL License? [y/N/v] (v to view) ").strip().lower()
         if answer in ("y", "yes"):
-            write_output(ACCEPTED, (digest + "\n").encode("ascii"), overwrite=True)
-            return
+            return True
         if answer in ("", "n", "no"):
-            raise SystemExit("OpenFGBL license declined. Build cancelled.")
+            return False
         if answer == "v":
             print(text)
 
 
 if __name__ == "__main__":
     try:
-        check_license(*sys.argv[1:])
+        if not check_license(*sys.argv[1:]):
+            raise SystemExit("OpenFGBL license declined. Build cancelled.")
     except (EOFError, KeyboardInterrupt):
         raise SystemExit("\nOpenFGBL build cancelled.") from None
-    except (OSError, UnicodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise SystemExit(str(exc)) from exc
