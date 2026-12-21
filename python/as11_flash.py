@@ -1277,16 +1277,13 @@ def require_integrity(checks: dict[str, Air11Integrity], *, label: str, allow_cr
 
 
 def verify_fgbl_protection(device: RunningBootloader, image_id: str | None) -> None:
-    """Check the running writer and the incoming bootloader's handoff to APPL."""
+    """Check the incoming bootloader's secure-area handoff to APPL."""
     protected = device.protection_active
     if protected is False:
         return
 
-    running = as11_bootloader(device.bid, require_known_version=True)
-    if protected is True and running is not None and running.can_write_protected_fgbl is False:
-        raise SystemExit(f"{device.bid} refuses to replace FGBL while MCU SECURITY is enabled")
-
-    incoming = as11_bootloader(image_id, require_known_version=True)
+    running = as11_bootloader(device.bid)
+    incoming = as11_bootloader(image_id)
     if incoming is None:
         raise SystemExit(f"Cannot confirm secure-area handoff for {image_id or 'unknown bootloader'} "
                          "while flash protection may be active")
@@ -1297,8 +1294,6 @@ def verify_fgbl_protection(device: RunningBootloader, image_id: str | None) -> N
         return
     if not incoming.supports_secure_area_handoff:
         raise SystemExit(f"FGBL {image_id} does not support secure-area handoff to APPL")
-    if running is None or running.can_write_protected_fgbl is None:
-        log.warning("Flash protection is active. It is unknown whether %s can write FGBL.", device.bid)
 
 
 def verify_device_payload(device: RunningBootloader, checked: CheckedPayload, *,
