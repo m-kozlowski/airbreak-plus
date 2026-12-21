@@ -145,13 +145,13 @@ proc _prepare_hardware {} {
     echo "Air11 NOR SPI5 ready: SCK=PH6 MISO=PH7 MOSI=PF9 CS=PH5"
 }
 
-proc _load_stub {} {
+proc _check_stub {} {
     variable AS11_NOR_STUB_ADDR
     variable AS11_NOR_STUB_BUFFER
     variable AS11_NOR_STUB_DONE_PC
     variable AS11_NOR_STUB_PATH
 
-    if {![file exists $AS11_NOR_STUB_PATH]} {
+    if {![file isfile $AS11_NOR_STUB_PATH]} {
         error "SRAM reader stub not found: $AS11_NOR_STUB_PATH; run: make as11-nor-sram-reader"
     }
 
@@ -173,7 +173,6 @@ proc _load_stub {} {
     }
 
     set AS11_NOR_STUB_DONE_PC [expr {$AS11_NOR_STUB_ADDR + $bkpt_off}]
-    load_image $AS11_NOR_STUB_PATH $AS11_NOR_STUB_ADDR bin
 }
 
 proc _run_stub {addr len} {
@@ -279,21 +278,26 @@ proc _write_dump {outfile t0} {
     if {$size != $AS11_NOR_SIZE} {
         error [format "NOR dump %s: got %d bytes, expected %d" $outfile $size $AS11_NOR_SIZE]
     }
+
+    set elapsed [expr {([clock milliseconds] - $t0) / 1000.0}]
+    echo [format "NOR dump complete: %d bytes in %.0fs -> %s" $size $elapsed $outfile]
 }
 
 proc dump {outfile} {
-    variable AS11_NOR_SIZE
+    variable AS11_NOR_STUB_PATH
+    variable AS11_NOR_STUB_ADDR
 
     if {$outfile eq ""} {
         error "output filename must not be empty"
     }
+    _check_stub
 
     set t0 [clock milliseconds]
     set failed [catch {
         set operation "NOR hardware setup"
         _prepare_hardware
         set operation "Loading SRAM reader"
-        _load_stub
+        load_image $AS11_NOR_STUB_PATH $AS11_NOR_STUB_ADDR bin
         set operation "Writing NOR dump to $outfile"
         _write_dump $outfile $t0
     } failure]
@@ -301,21 +305,14 @@ proc dump {outfile} {
     # AXI SRAM now contains the reader and NOR data. Never resume the saved
     # firmware context; restart the device from reset on every exit path.
     echo "Resetting target after NOR dump..."
-    set reset_failed [catch {reset run} reset_failure]
+    if {[catch {reset run}]} {
+        echo "WARNING: Could not confirm target reset. Power-cycle the device if necessary."
+    }
 
     if {$failed} {
         if {[string trim $failure] eq ""} {set failure "$operation failed"}
-        if {$reset_failed} {
-            error [_with_detail "$failure; target reset also failed" $reset_failure]
-        }
         error $failure
     }
-    if {$reset_failed} {
-        error [_with_detail "NOR dump completed, but target reset failed" $reset_failure]
-    }
-
-    set elapsed [expr {([clock milliseconds] - $t0) / 1000.0}]
-    echo [format "NOR dump complete: %d bytes in %.0fs -> %s" $AS11_NOR_SIZE $elapsed $outfile]
 }
 
 }
