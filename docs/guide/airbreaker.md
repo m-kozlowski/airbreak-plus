@@ -223,7 +223,7 @@ The other connections run the tool once per button:
 
 | Button | SWD | UART, AirBridge | Native protocol | Patched bootloader |
 |--------|-----|-----------------|-----------------|--------------------|
-| Check device | `identify` | `--info` | `as11_config.py get ApplicationIdentifier BootloaderIdentifier` | `service enter` |
+| Check device | `identify` | `--info` | [`as11_flash.py identify`](../tools/as11_flash.md#identify) | `service enter` |
 | Dump backup | `dump BACKUP` | `--dump BACKUP` | -- | `service read-flash BACKUP --enter` |
 | Flash | the region's command with `FIRMWARE` | `-f FIRMWARE` and the region | `flash -f FIRMWARE` and the region | `service flash -f FIRMWARE` and the region |
 | Verify | `verify FIRMWARE` | -- | -- | -- |
@@ -290,11 +290,15 @@ make as11 AIR11_PATCH_ARGS='--preset NAME'
 > stock firmware. Keep the file safe so you can restore the original firmware.
 
 For a first Air11 installation, [check the bootloader](as11/quickstart.md#1-check-the-bootloader)
-and use only a method listed for your device. With BLE or native CAN,
-**Check device** shows `BootloaderIdentifier` in the log. Over SWD, it
-runs `identify`, which also shows whether the bootloader is protected
-(`SECURITY`). On a protected device, install in the terminal by following
+and use only a method listed for your device. Over SWD, **Check device**
+shows the bootloader ID and whether it is protected (`SECURITY`). On a
+protected device, install in the terminal by following
 [Factory-secured devices](as11/factory_secured.md).
+
+With the native protocol, **Check device** shows the application and
+bootloader IDs in the log. If the application reports an OpenFGBL version,
+`Bootloader` shows that version and `Compatibility` shows the ID used for
+updates. A factory version number alone does not rule out OpenFGBL.
 
 1. Connect the device:
    - SWD: open the device and connect the programmer as in
