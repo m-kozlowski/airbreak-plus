@@ -91,7 +91,8 @@ Device options are accepted before or after the command.
 |--------|----------|-------------------|
 | `-o`, `--output ABC` | `build` | Required output container path |
 | `--format {0005,0006}` | `build` | OTA container format. Default `0005` |
-| `--signing-key PEM` | `build` | RSA-4096 private key in PEM format. Required for `0006` |
+| `--signing-key PEM` | `build` | RSA-4096 private key in PEM format. Required for `0006` or `--sign-blocks` |
+| `--sign-blocks` | `build` | Sign each included CONF and APPL block and update its CRC16 |
 | `--save-abc PATH` | `flash` | Save the built container |
 | `--fingerprint-preset NAME` | `build`, `flash` | Compatibility preset from `build --help`. Default `auto` detects the installed release during live `flash` |
 | `--conf-appl-fingerprint U32` | `build`, `flash` | Override CONF/APPL compatibility fingerprint |
@@ -174,8 +175,11 @@ as11_flash.py build --full as11.bin --format 0006 \
     --signing-key owner-private.pem -o update.abc
 ```
 
-`--format 0006` signs only the container. CONF and APPL keep their
-signatures from the input image.
+By default, `--format 0006` signs only the container. CONF and APPL
+keep their signatures from the input image. In either format,
+`--sign-blocks` signs each included CONF and APPL block with
+`--signing-key`. Signing requires an existing type 1 signature or
+an empty signature area.
 
 To verify a saved file with `info` or `extract`, save the public key as
 `keys/fgbl/<skf>.pem`. Use the eight lowercase hex digits of the SKF

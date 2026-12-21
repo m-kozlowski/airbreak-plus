@@ -83,9 +83,10 @@ from as11_rpc import (  # noqa: E402
 )
 from resmed_credentials import load_all_credentials  # noqa: E402
 from lib.as11_firmware import (  # noqa: E402
-    AS11_IMAGE_SIZES, FGBL_KEY_DIR, OPENFGBL, Air11Bootloader, Air11Integrity, Air11Verifier, RunningBootloader,
+    AS11_APCX_BLOCKS, AS11_IMAGE_SIZES, FGBL_KEY_DIR, OPENFGBL, Air11Bootloader, Air11Integrity, Air11Verifier,
+    RunningBootloader,
     as11_boot_id, as11_bootloader, as11_has_fgbl, as11_integrity_error, as11_layout_for_fgbl, as11_layout_for_image,
-    as11_signature_valid, as11_standalone_block, fgbl_public_key_sha256, fgbl_skf,
+    as11_sign_block, as11_signature_valid, as11_standalone_block, fgbl_public_key_sha256, fgbl_skf,
     load_as11_signing_key, load_fgbl_public_key, openfgbl_policy, openfgbl_version,
 )
 from lib.as11_openfgbl import OpenFgblPolicy  # noqa: E402
@@ -168,7 +169,8 @@ class CheckedPayload:
             same_coverage = (result.crc is not None) == (name in boot.crc_blocks)
             if apcx_key_digests is None and same_coverage and (not signed or skf in result.signatures):
                 signatures = {skf: result.signatures[skf]} if signed else {}
-                checks[name] = replace(result, boot_id=bid, signatures=signatures, signature_errors=())
+                checks[name] = replace(result, boot_id=bid, signatures=signatures, signature_errors=(),
+                                       local_keys_only=False)
             else:
                 if verifier is None:
                     verifier = Air11Verifier(bid, skf=skf, apcx_key_digests=apcx_key_digests)
@@ -176,17 +178,38 @@ class CheckedPayload:
         return checks
 
 
-def check_payload(payload: bytes, target: TargetRegion, *, fix_crc: bool = False) -> CheckedPayload:
+
+def check_payload(payload: bytes, target: TargetRegion, *, fix_crc: bool = False,
+                  signing_key=None, sign_blocks: bool = False, allow_crc_mismatch: bool = False) -> CheckedPayload:
     """Check the supplied bytes with the incoming FGBL, or all known keys for a partial update."""
     bid = as11_boot_id(payload) if "FGBL" in target.blocks else None
-    verifier = Air11Verifier(bid, fgbl=payload, layout=target.layout)
+    public_key = signing_key.public_key() if signing_key is not None else None
+    verifier = Air11Verifier(bid, fgbl=payload, layout=target.layout, local_key=public_key)
     target = replace(target, layout=verifier.layout)
     if len(payload) != target.size:
         raise ImageError(f"{target.code}: expected {target.size} bytes, got {len(payload)}")
     checks = {}
-    buf = bytearray(payload) if fix_crc else None
+    buf = bytearray(payload) if fix_crc or sign_blocks else None
     for name, off, size in regions_in_payload(target):
-        result = verifier.check(name, payload[off:off + size])
+        block = payload[off:off + size]
+        signing = sign_blocks and name in AS11_APCX_BLOCKS
+        if signing:
+            if not (fix_crc or allow_crc_mismatch) and not block_crc(block)[2]:
+                raise ImageError(f"{name} CRC mismatch before signing. Use --fix-crc to recalculate it.")
+            block = as11_sign_block(name, block, signing_key)
+            buf[off:off + size] = block
+        result = verifier.check(name, block)
+        if signing:
+            skf = fgbl_skf(fgbl_public_key_sha256(public_key))
+            if skf not in result.signatures:
+                raise ImageError(f"{name}: cannot verify the new signature with SKF 0x{skf:08x} "
+                                 f"under the image's bootloader policy. {result}")
+            if not result.signatures[skf]:
+                raise ImageError(f"{name}: invalid new signature for SKF 0x{skf:08x}")
+            if not result.crc[2]:
+                raise ImageError(f"{name}: CRC mismatch after signing")
+        if not (verifier.boot and verifier.boot.signed_blocks):
+            result = replace(result, local_keys_only=True)
         if fix_crc and result.crc and not result.crc[2]:
             crc = result.crc[1]
             buf[off + size - 2:off + size] = crc.to_bytes(2, "big")
@@ -194,7 +217,7 @@ def check_payload(payload: bytes, target: TargetRegion, *, fix_crc: bool = False
             result = replace(result, crc=block_crc(buf[off:off + size]))
             print(f"  fixed {name} CRC -> 0x{crc:04X}")
         checks[name] = result
-    return CheckedPayload(target, bytes(buf) if fix_crc else bytes(payload), checks)
+    return CheckedPayload(target, bytes(buf) if buf is not None else bytes(payload), checks)
 
 
 def parse_u32(text: str) -> int:
@@ -1220,11 +1243,11 @@ def require_integrity(checks: dict[str, Air11Integrity], *, label: str, allow_cr
     for name, result in checks.items():
         if error := as11_integrity_error(name, result, allow_crc_mismatch=allow_crc_mismatch,
                                          allow_unsigned=allow_unsigned):
-            raise SystemExit(f"{label}: {error}")
+            raise SystemExit(error if label == name else f"{label}: {error}")
         if signatures is SignaturePolicy.WARN and result.signature_failed(name):
             warning = ("OpenFGBL checks signatures before installation." if result.require_apcx_signature else
                        "Stock FGBL 2.1 checks signatures after programming and may fail to boot.")
-            log.warning("--force: %s signature unverified (%s). %s", name, result, warning)
+            log.warning("--force: %s: %s. %s", name, result, warning)
 
 
 def verify_device_payload(device: RunningBootloader, checked: CheckedPayload, *,
@@ -1324,9 +1347,11 @@ def verify_service_update(device: RunningBootloader, checked: CheckedPayload, *,
     verify_device_payload(device, checked, allow_crc_mismatch=force, signatures=signatures)
 
 
-def prepare_payload(args, target: TargetRegion, *, signatures: SignaturePolicy = SignaturePolicy.ENFORCE) -> CheckedPayload:
+def prepare_payload(args, target: TargetRegion, *, signatures: SignaturePolicy = SignaturePolicy.ENFORCE,
+                    signing_key=None) -> CheckedPayload:
     target, payload = load_payload(args, target)
-    checked = check_payload(payload, target, fix_crc=args.fix_crc)
+    checked = check_payload(payload, target, fix_crc=args.fix_crc, signing_key=signing_key,
+                            sign_blocks=getattr(args, "sign_blocks", False), allow_crc_mismatch=args.force)
     for name, result in checked.checks.items():
         print(f"  {name}: {result}")
     require_integrity(checked.checks, label="input image", allow_crc_mismatch=args.force, signatures=signatures)
@@ -1341,8 +1366,13 @@ def prepare_ota(args, target: TargetRegion) -> tuple[bytes, dict]:
                 args.fingerprint_preset, args.conf_appl_compatibility_fingerprint,
                 args.fgbl_appl_compatibility_fingerprint, args.fg_security_fingerprint)):
             raise SystemExit("fingerprint options apply only to --format 0005")
-    elif args.signing_key is not None:
-        raise SystemExit("--signing-key requires --format 0006")
+    elif args.signing_key is not None and not args.sign_blocks:
+        raise SystemExit("--signing-key requires --format 0006 or --sign-blocks")
+    if args.sign_blocks:
+        if args.signing_key is None:
+            raise SystemExit("--sign-blocks requires --signing-key")
+        if target.code == "FGBL":
+            raise SystemExit("--sign-blocks requires a target containing CONF or APPL")
 
     output = args.output
     if any(paths_alias(output, path) for _, path, _ in firmware_sources(args)):
@@ -1353,7 +1383,7 @@ def prepare_ota(args, target: TargetRegion) -> tuple[bytes, dict]:
             raise SystemExit("output must differ from the signing key")
         prompt = getpass.getpass if sys.stdin and sys.stdin.isatty() else None
         signing_key = load_as11_signing_key(args.signing_key, password_prompt=prompt)
-    checked = prepare_payload(args, target)
+    checked = prepare_payload(args, target, signing_key=signing_key)
     if args.format == "0006":
         abc = build_0006(checked.target, checked.data, signing_key=signing_key)
     else:
@@ -2015,6 +2045,8 @@ def cmd_extract(args) -> int:
                 print("  FGBL: unavailable")
                 continue
             result = verifier.check(name, payload[off:off + size])
+            if not (verifier.boot and verifier.boot.signed_blocks):
+                result = replace(result, local_keys_only=True)
             print(f"  {name}: {result}")
 
     if info["format"] == FORMAT_0006:
@@ -2557,7 +2589,9 @@ def main(argv=None) -> int:
     p_b.add_argument("--format", choices=("0005", "0006"), default="0005",
                      help="OTA container format (default: 0005)")
     p_b.add_argument("--signing-key", type=Path, metavar="PEM",
-                     help="RSA-4096 private key for --format 0006")
+                     help="RSA-4096 private key for --format 0006 or --sign-blocks")
+    p_b.add_argument("--sign-blocks", action="store_true",
+                     help="sign each included CONF and APPL block with --signing-key and update its CRC16")
     p_b.add_argument("--block", metavar="NAME",
                      help="select CONF, APPL, APCX, FGBL, or FGCB from the "
                           "supplied firmware regions")

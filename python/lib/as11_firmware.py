@@ -35,6 +35,7 @@ AS11_LAYOUT = {
 AS11_BLOCK_NAMES = tuple(AS11_LAYOUT)
 AS11_APCX_BLOCKS = ("CONF", "APPL")
 AS11_SIGNATURE_SIZE = 512
+AS11_SIGNATURE_HEADER = struct.Struct("<II")
 AS11_APCX_SIZE = AS11_FULL_IMAGE_SIZE - AS11_LAYOUT["CONF"][0]
 AS11_IMAGE_SIZES = (AS11_FULL_IMAGE_SIZE, AS11_APCX_SIZE)
 AS11_BID_SIZE = 0x20
@@ -304,6 +305,27 @@ def as11_signature_valid(data, signature, key):
     return True
 
 
+def as11_sign_block(name, block, key):
+    """Replace a CONF or APPL signature and cover the new trailer with CRC16."""
+    if name not in AS11_APCX_BLOCKS or len(block) != AS11_LAYOUT[name][1]:
+        raise ImageError("expected a complete CONF or APPL block")
+    end = len(block) - AS11_SIGNATURE_SIZE - 2
+    header = end - AS11_SIGNATURE_HEADER.size
+    data = bytearray(block)
+    marker, _ = AS11_SIGNATURE_HEADER.unpack_from(data, header)
+    if marker != 1:
+        trailer = data[header:-2]
+        if trailer != b"\xff" * len(trailer) and trailer != bytes(len(trailer)):
+            raise ImageError(f"{name}: refusing to overwrite an unrecognized signature trailer")
+        AS11_SIGNATURE_HEADER.pack_into(data, header, 1, 0)
+    signature = as11_sign(bytes(data[:end]), key)
+    if len(signature) != AS11_SIGNATURE_SIZE:
+        raise ImageError(f"{name}: expected an RSA-4096 signature")
+    data[end:-2] = signature
+    data[-2:] = block_crc(data)[1].to_bytes(2, "big")
+    return bytes(data)
+
+
 @dataclass(frozen=True)
 class Air11Integrity:
     boot_id: str | None
@@ -357,7 +379,8 @@ class Air11Integrity:
 class Air11Verifier:
     """Report block checks for one bootloader or all known keys if FGBL is absent."""
 
-    def __init__(self, boot_id, *, fgbl=None, skf=None, layout=AS11_LAYOUT, apcx_key_digests=None):
+    def __init__(self, boot_id, *, fgbl=None, skf=None, layout=AS11_LAYOUT, apcx_key_digests=None,
+                 local_key=None):
         self.boot_id = boot_id
         self.boot = as11_bootloader(boot_id)
         self.layout = self.boot.layout if self.boot else layout
@@ -371,19 +394,17 @@ class Air11Verifier:
             self.policy = openfgbl_policy(fgbl)
             self.require_apcx = bool(self.policy & OpenFgblPolicy.REQUIRE_APCX_SIGNATURES)
         try:
-            self._load_keys(fgbl, skf, apcx_key_digests)
+            self._load_keys(fgbl, skf, apcx_key_digests, local_key)
         except (ImageError, OSError) as exc:
             self.key_errors.append(str(exc))
 
-    def _load_keys(self, fgbl, skf, apcx_key_digests):
+    def _load_keys(self, fgbl, skf, apcx_key_digests, local_key):
         if apcx_key_digests is not None:
             if not apcx_key_digests:
                 raise ImageError("CONF/APPL signature verification requires at least one key digest")
             # The SKF selects a file, but only the complete digest identifies a trusted key.
             paths = [(FGBL_KEY_DIR / f"{fgbl_skf(digest):08x}.pem", digest) for digest in apcx_key_digests]
-        elif self.boot and not self.require_apcx:
-            if not self.boot.signed_blocks:
-                return
+        elif self.boot and self.boot.signed_blocks:
             digest = None
             if fgbl is not None:
                 digest = self.boot.public_key_sha256(fgbl)
@@ -394,11 +415,15 @@ class Air11Verifier:
             if not path.is_file():
                 raise ImageError(f"unknown FGBL public key (SKF 0x{skf:08x})")
             paths = [(path, digest)]
-        else:
+        elif self.boot is None or self.require_apcx or local_key is not None:
             # An incoming OpenFGBL manifest gives the policy but no key digests.
+            if local_key is not None:
+                self.keys[fgbl_skf(fgbl_public_key_sha256(local_key))] = local_key
             paths = [(path, None) for path in sorted(FGBL_KEY_DIR.glob("*.pem"))]
-            if not paths:
+            if not paths and not self.keys:
                 raise ImageError(f"no FGBL public keys in {FGBL_KEY_DIR}")
+        else:
+            return
 
         for path, digest in paths:
             if not re.fullmatch(r"[0-9a-f]{8}\.pem", path.name):
@@ -420,14 +445,16 @@ class Air11Verifier:
         if len(block) != expected:
             raise ImageError(f"{name}: expected {expected} bytes, got {len(block)}")
         crc = block_crc(block) if as11_has_crc(name, self.boot_id) else None
-        end = len(block) - 512 - (2 if crc is not None else 0)
-        present = int.from_bytes(block[end - 8:end - 4], "little") == 1
+        end = len(block) - AS11_SIGNATURE_SIZE - (2 if crc is not None else 0)
+        marker, _ = AS11_SIGNATURE_HEADER.unpack_from(block, end - AS11_SIGNATURE_HEADER.size)
+        present = marker == 1
         required = self.require_apcx and name in AS11_APCX_BLOCKS
-        if not present or (self.boot and name not in self.boot.signed_blocks and not required):
+        check_local = self.keys and name in AS11_APCX_BLOCKS
+        if not present or (self.boot and name not in self.boot.signed_blocks and not required and not check_local):
             return Air11Integrity(self.boot_id, crc, present, {}, require_apcx_signature=required)
         signatures = {}
         if self.keys:
-            data, signature = bytes(block[:end]), bytes(block[end:end + 512])
+            data, signature = bytes(block[:end]), bytes(block[end:end + AS11_SIGNATURE_SIZE])
             signatures = self.verify_signature(data, signature)
         return Air11Integrity(self.boot_id, crc, present, signatures, tuple(self.key_errors), required)
 
