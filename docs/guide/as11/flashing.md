@@ -26,7 +26,7 @@ not the factory one.
 |---|---|
 | Factory 1.1.0 | [Native CAN](#native-can) or [SWD](#swd) |
 | Factory 1.1.0 with the fgbl-service extension | [CAN in service mode](#can-in-service-mode) or [SWD](#swd) |
-| OpenFGBL | [CAN in service mode](#can-in-service-mode), or [SWD](#swd) with an image that contains OpenFGBL or no bootloader |
+| OpenFGBL | Service mode over [CAN](#can-in-service-mode) or [Bluetooth in AirBreaker](../airbreaker.md#openfgbl-over-ble), or [SWD](#swd) with an image that contains OpenFGBL or no bootloader |
 | Factory 2.1.0, unprotected | [SWD](#swd), with an image built with `OPENFGBL=1` |
 | Factory 2.1.0, protected | [Factory-secured devices](factory_secured.md) |
 

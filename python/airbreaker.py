@@ -80,9 +80,10 @@ LINKS = {
     "airbridge": dict(label="AirBridge (TCP)", mode="uart", field="host", option="-p", prefix="tcp:"),
     "can": dict(label="CAN", field="port", option="-d", prefix="can:"),
     "aircannect": dict(label="AirCANnect (TCP)", field="host", option="-d", prefix="tcp:"),
-    "ble": dict(label="BLE", mode="native", field="device", option="-d", prefix="ble:"),
+    "ble": dict(label="BLE", field="device", option="-d", prefix="ble:"),
 }
 PROTOCOLS = {"native": "native (JSON-RPC)", "service": "patched bootloader"}
+BLE_PROTOCOLS = {**PROTOCOLS, "service": "OpenFGBL service"}
 FILE = object()   # the file argument of an action
 # What the buttons run over each tool protocol: action -> (tool, arguments); a missing action is unavailable. Flash
 # adds the region's options. more lists the actions outside the standard steps: (label, file name, tool, arguments).
@@ -589,8 +590,9 @@ class App(tk.Tk):
         self.ocd_serial = tk.StringVar(value=self.settings.get("ocd_serial", ""))
         self.flash_file = tk.StringVar(value=settings.get("flash_file") or self.output)
         self.backup = tk.StringVar(value=settings.get("backup") or self.default_backup)
-        self.link_var, self.protocol_var, self.region_var = tk.StringVar(), tk.StringVar(), tk.StringVar()
-        self.can_type, self.ble_apply, self.ble_key = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.link_var, self.region_var, self.can_type = tk.StringVar(), tk.StringVar(), tk.StringVar()
+        self.protocol_var, self.ble_protocol_var = tk.StringVar(), tk.StringVar()
+        self.ble_apply, self.ble_key, self.ble_service_key = tk.StringVar(), tk.StringVar(), tk.StringVar()
         self.fields = {name: tk.StringVar() for name in ("port", "host", "device")}   # LINKS field -> its value
 
         ttk.Label(flash, text="Connection:").grid(row=0, column=0, sticky="w", pady=(0, 4))
@@ -600,12 +602,14 @@ class App(tk.Tk):
         self.link_box.pack(side="left")
         self.link_box.bind("<<ComboboxSelected>>", lambda _: self.link_changed())
         self.protocol_label = ttk.Label(choice, text="Protocol:")
-        self.protocol_box = ttk.Combobox(choice, textvariable=self.protocol_var, values=list(PROTOCOLS.values()),
-                                         state="readonly", width=19)
+        self.protocol_box = ttk.Combobox(choice, state="readonly", width=19)
         self.protocol_box.bind("<<ComboboxSelected>>", lambda _: self.link_changed())
         Tooltip(self.protocol_box, lambda: wrap_lines(
-            "native: the JSON-RPC interface of the running application. patched bootloader: the bootloader "
-            "service of patch-fgbl-service, which also dumps the flash; the tool enters it with a reset."))
+            "Use native for the running application. " + (
+                "For OpenFGBL service, hold Start/Stop during power-on and release it when the light "
+                "alternates white and green." if self.link() == "ble" else
+                "With patched bootloader, the tool restarts the device into the service mode of OpenFGBL "
+                "or the fgbl-service extension if needed.")))
 
         self.field_label = ttk.Label(flash)
         self.field_label.grid(row=1, column=0, sticky="w", pady=(0, 4))
@@ -649,14 +653,20 @@ class App(tk.Tk):
                                postcommand=lambda: ble_box.configure(values=ble_devices()))
         ble_box.pack(side="left")
         Tooltip(ble_box, lambda: wrap_lines(
+            "Enter the advertised OpenFGBL-XXXXXXXX name, device address or stored alias. "
+            "Watch the log for a request to press Start/Stop." if self.mode() == "service" else
             "A paired device: its alias or address. Pair it once from a terminal with python/as11_config.py devices "
             "pair ADDRESS."))
-        ttk.Label(ble, text="Apply:").pack(side="left", padx=(12, 4))
-        apply_box = ttk.Combobox(ble, textvariable=self.ble_apply, values=BLE_APPLY, state="readonly", width=13)
+        self.apply_frame = ttk.Frame(ble)
+        self.apply_frame.pack(side="left")
+        ttk.Label(self.apply_frame, text="Apply:").pack(side="left", padx=(12, 4))
+        apply_box = ttk.Combobox(self.apply_frame, textvariable=self.ble_apply, values=BLE_APPLY,
+                                 state="readonly", width=13)
         apply_box.pack(side="left")
         apply_box.bind("<<ComboboxSelected>>", lambda _: self.link_changed())
         Tooltip(apply_box, lambda: wrap_lines(
             "authenticated needs the device's OTA key. plain needs firmware with patch-rpc-permissions."))
+        self.ble_service_hint = ttk.Label(ble, text="Hold Start/Stop at power-on")
         self.field_frames = dict(swd=swd, port=port, host=host, device=ble)
         self.can_type_label.pack(side="left", padx=(12, 4))   # measured with the CAN fields; link_changed() hides them
         self.can_type_box.pack(side="left")
@@ -665,16 +675,23 @@ class App(tk.Tk):
                          height=max(frame.winfo_reqheight() for frame in self.field_frames.values()))
         fields.pack_propagate(False)
 
-        key_entry = ttk.Entry(flash, textvariable=self.ble_key)
-        self.key_row = (ttk.Label(flash, text="OTA key file:"), key_entry, ttk.Button(
-            flash, text="Browse...", command=lambda: self.browse(
-                self.ble_key, False, [("OTA key", "*.hex *.bin *.key"), ("All files", "*.*")])))
-        self.key_row[0].grid(row=2, column=0, sticky="w", pady=(0, 4))
-        key_entry.grid(row=2, column=1, sticky="we", padx=6, pady=(0, 4))
-        self.key_row[2].grid(row=2, column=2, pady=(0, 4))
-        Tooltip(key_entry, lambda: wrap_lines(
-            "Optional: the OTA key, 32 bytes or 64 hexadecimal digits. Without it the tool takes the key stored "
-            "for the paired device or AS11_OTA_KEY."))
+        self.key_rows = {}
+        for mode, name, var, pattern, tip in (
+                ("native", "OTA key", self.ble_key, "*.hex *.bin *.key",
+                 "Optional OTA key, 32 bytes or 64 hexadecimal digits. Leave blank to use AS11_OTA_KEY "
+                 "or the key stored for the paired device."),
+                ("service", "Service key", self.ble_service_key, "*.pem",
+                 "Optional OpenFGBL client private key (X25519 PEM). Leave blank to use the key configured "
+                 "for the device or a new key for each connection.")):
+            label = ttk.Label(flash, text=name + " file:")
+            entry = ttk.Entry(flash, textvariable=var)
+            button = ttk.Button(flash, text="Browse...", command=lambda v=var, f=(name, pattern):
+                                self.browse(v, False, [f, ("All files", "*.*")]))
+            label.grid(row=2, column=0, sticky="w", pady=(0, 4))
+            entry.grid(row=2, column=1, sticky="we", padx=6, pady=(0, 4))
+            button.grid(row=2, column=2, pady=(0, 4))
+            Tooltip(entry, lambda t=tip: wrap_lines(t))
+            self.key_rows[mode] = (label, entry, button)
         for row, (label, var, saving) in ((3, ("Firmware:", self.flash_file, False)),
                                           (5, ("Backup (dump):", self.backup, True))):
             ttk.Label(flash, text=label).grid(row=row, column=0, sticky="w", pady=(0, 4))
@@ -1175,12 +1192,14 @@ class App(tk.Tk):
         self.platform_settings[self.platform.name] = {
             "input": self.infile.get(), "flash_file": self.flash_file.get(),
             "backup": self.backup.get(), "preset": self.name,
-            "link": self.link(), "protocol": self.link_protocol(), "can_type": self.can_type.get(),
+            "link": self.link(), "protocol": self.link_protocol("can"), "can_type": self.can_type.get(),
             "ble_apply": self.ble_apply.get(), "ble_key": self.ble_key.get(),
             **{name: var.get() for name, var in self.fields.items()},
         }
         if self.platform.name == "air11":
-            self.platform_settings["air11"]["openfgbl"] = self.openfgbl.get()
+            self.platform_settings["air11"].update(
+                openfgbl=self.openfgbl.get(), ble_protocol=self.link_protocol("ble"),
+                ble_service_key=self.ble_service_key.get())
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
                 json.dump({"platform": self.platform.name,
@@ -1193,7 +1212,7 @@ class App(tk.Tk):
     def append(self, text, tag=None):
         if tag is None:
             tag = ("fail" if "[ERROR]" in text or ": error:" in text or "Error:" in text or text.startswith(("error:", "Traceback"))
-                   else "warn" if "[WARN]" in text or "[SKIP]" in text or text.startswith("Warn :")
+                   else "warn" if "[WARN]" in text or "[SKIP]" in text or text.startswith(("Warn :", "Press Start/Stop"))
                    else "pass" if "[OK]" in text else "")
         self.log.config(state="normal")
         self.log.insert("end", text + "\n", tag)
@@ -1399,16 +1418,18 @@ class App(tk.Tk):
     def link(self):
         return next(key for key, link in LINKS.items() if link["label"] == self.link_var.get())
 
-    def link_protocol(self):
-        return next(key for key, label in PROTOCOLS.items() if label == self.protocol_var.get())
+    def link_protocol(self, link):
+        labels, var = (BLE_PROTOCOLS, self.ble_protocol_var) if link == "ble" else (PROTOCOLS, self.protocol_var)
+        return next(key for key, label in labels.items() if label == var.get())
 
     def mode(self):
         """What the buttons run: "swd" or a TOOL_ACTIONS protocol."""
-        return LINKS[self.link()].get("mode") or self.link_protocol()
+        link = self.link()
+        return LINKS[link].get("mode") or self.link_protocol(link)
 
     def link_text(self):
         link = LINKS[self.link()]
-        return link["label"] if "mode" in link else "%s, %s" % (link["label"], self.protocol_var.get())
+        return link["label"] if "mode" in link else "%s, %s" % (link["label"], self.protocol_box.get())
 
     def actions(self):
         return SWD_ACTIONS if self.mode() == "swd" else TOOL_ACTIONS[self.mode()]
@@ -1426,11 +1447,13 @@ class App(tk.Tk):
         self.link_box["values"] = [LINKS[key]["label"] for key in links]
         self.link_var.set(LINKS[settings.get("link") if settings.get("link") in links else links[0]]["label"])
         self.protocol_var.set(PROTOCOLS.get(settings.get("protocol"), PROTOCOLS["native"]))
+        self.ble_protocol_var.set(BLE_PROTOCOLS.get(settings.get("ble_protocol"), BLE_PROTOCOLS["native"]))
         for name, var in self.fields.items():
             var.set(settings.get(name, ""))
         self.can_type.set(settings.get("can_type") if settings.get("can_type") in CAN_TYPES else CAN_TYPES[0])
         self.ble_apply.set(settings.get("ble_apply") if settings.get("ble_apply") in BLE_APPLY else BLE_APPLY[0])
         self.ble_key.set(settings.get("ble_key", ""))
+        self.ble_service_key.set(settings.get("ble_service_key", ""))
         self.region_var.set("")
         self.link_changed()
 
@@ -1438,6 +1461,8 @@ class App(tk.Tk):
         """Shows the fields and regions of the selected connection and enables what it can do. A region the
         connection also has stays selected."""
         link = LINKS[self.link()]
+        ble = self.link() == "ble"
+        mode = self.mode()
         field = link.get("field", "swd")
         self.field_label.config(text=dict(swd="Adapter:", port="Port:", host="Host:", device="Device:")[field])
         for name, frame in self.field_frames.items():
@@ -1445,6 +1470,8 @@ class App(tk.Tk):
                 frame.pack(side="left")
             else:
                 frame.pack_forget()
+        self.protocol_box.configure(textvariable=self.ble_protocol_var if ble else self.protocol_var,
+                                    values=list((BLE_PROTOCOLS if ble else PROTOCOLS).values()))
         for widget, padx in ((self.protocol_label, (12, 4)), (self.protocol_box, 0)):
             if "mode" in link:
                 widget.pack_forget()
@@ -1455,12 +1482,20 @@ class App(tk.Tk):
                 widget.pack(side="left", padx=padx)
             else:
                 widget.pack_forget()
-        for widget in self.key_row:
-            if self.link() == "ble":
-                widget.grid()
-                widget.state(["!disabled"] if self.ble_apply.get() == "authenticated" else ["disabled"])
-            else:
-                widget.grid_remove()
+        if ble and mode == "service":
+            self.apply_frame.pack_forget()
+            self.ble_service_hint.pack(side="left", padx=(12, 0))
+        else:
+            self.ble_service_hint.pack_forget()
+            self.apply_frame.pack(side="left")
+        enabled = mode == "service" or self.ble_apply.get() == "authenticated"
+        for protocol, row in self.key_rows.items():
+            for widget in row:
+                if ble and mode == protocol:
+                    widget.grid()
+                    widget.state(["!disabled"] if enabled else ["disabled"])
+                else:
+                    widget.grid_remove()
         names = [label for label, _ in self.regions()]
         self.region_box["values"] = names
         if self.region_var.get() not in names:
@@ -1490,7 +1525,7 @@ class App(tk.Tk):
         args = [path if arg is FILE else arg for arg in args]
         if action == "flash":
             args += self.region()
-            if self.link() == "ble":
+            if self.link() == "ble" and self.mode() == "native":
                 key = self.ble_key.get().strip()
                 if self.ble_apply.get() == "plain":
                     args.append("--apply-plain")
@@ -1498,13 +1533,18 @@ class App(tk.Tk):
                     args += ["--key-file", os.path.abspath(key)]
         return tool, args
 
-    def device_args(self, value):
-        """The tool's device options for the value of the connection field."""
+    def device_args(self, value, args):
+        """Combine the selected connection and action, including actions from More."""
         link = LINKS[self.link()]
-        args = [link["option"], link["prefix"] + value]
+        command = [link["option"], link["prefix"] + value]
         if self.link() == "can" and self.can_type.get() != "auto":
-            args += ["--can-flavour", self.can_type.get()]
-        return args
+            command += ["--can-flavour", self.can_type.get()]
+        command.extend(args)
+        if self.link() == "ble" and self.mode() == "service":
+            key = self.ble_service_key.get().strip()
+            if key:
+                command += ["--key-file", os.path.abspath(key)]
+        return command
 
     def action_tip(self, action, tip):
         """The button's tooltip: what it does and, over the selected connection, what it runs."""
@@ -1516,8 +1556,8 @@ class App(tk.Tk):
         else:
             tool, args = self.tool_args(action, path)
             field = LINKS[self.link()]["field"]
-            device = self.device_args(self.fields[field].get().strip() or field.upper())
-            runs = shlex.join(["python/" + tool] + device + args)
+            value = self.fields[field].get().strip() or field.upper()
+            runs = shlex.join(["python/" + tool] + self.device_args(value, args))
         return wrap_lines(tip) + "\n\n" + wrap_lines(runs)
 
     def run_device(self, action, path, title, done, kind=None, flashing=False):
@@ -1541,7 +1581,7 @@ class App(tk.Tk):
             messagebox.showerror(TITLE, "Enter the %s for %s." % (link["field"], link["label"]))
             return
         self.save_settings()
-        command = [sys.executable, "-u", os.path.join(HERE, tool)] + self.device_args(value) + list(args)
+        command = [sys.executable, "-u", os.path.join(HERE, tool)] + self.device_args(value, args)
         self.run("%s over %s" % (title, self.link_text()), command, done, kind, flashing)
 
     def device_check(self):

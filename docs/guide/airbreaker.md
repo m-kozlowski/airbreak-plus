@@ -182,7 +182,7 @@ bottom. You can drag the divider between them.
 - **More** backs up the separate memory chip that holds device data. On
   Air10, use UART or AirBridge for the EEPROM. On Air11,
   [back up the NOR chip](as11/service_dump.md#back-up-the-nor-chip-and-ota-key)
-  over CAN or AirCANnect with the **patched bootloader** protocol.
+  over CAN, AirCANnect or Bluetooth in service mode.
 - Hover a button for the command it runs over the selected connection.
 
 The log at the bottom shows the output. Green lines are successful steps,
@@ -199,30 +199,32 @@ ends with `Update triggered` instead; see [Flashing](#flashing).
 | AirBridge (TCP) | Air10 | **Host**: `HOST[:PORT]` of the bridge | `resmed_flash.py` |
 | CAN | Air11 | **Port** of the CAN adapter, or a SocketCAN interface such as `can0`; **Adapter type** `waveshare` for Waveshare adapters | `as11_flash.py`, `as11_config.py` |
 | AirCANnect (TCP) | Air11 | **Host**: `HOST[:PORT]` of the bridge | `as11_flash.py`, `as11_config.py` |
-| BLE | Air11 | **Device**: alias or address of a paired device; **Apply**; **OTA key file** (optional) | `as11_flash.py`, `as11_config.py` |
+| BLE, native | Air11 | **Device** (paired alias or address), **Apply**, optional **OTA key file** | `as11_flash.py`, `as11_config.py` |
+| BLE, [OpenFGBL service](#openfgbl-over-ble) | Air11 | **Device** (advertised name, address or alias), optional **Service key file** | `as11_flash.py` |
 
-The Port list shows the serial ports found on the system; the Device list
-shows the stored pairings.
+The **Port** list shows the serial ports found on the system. The
+**Device** list shows saved Air11 aliases and addresses.
 
-For Air11 over CAN or AirCANnect, **Protocol** selects how the window
-communicates with the device.
+For Air11 over CAN, AirCANnect or BLE, **Protocol** selects how the
+window communicates with the device. AirBreaker remembers the BLE
+choice separately from CAN and AirCANnect.
 
 - **native (JSON-RPC)** talks to the running application.
-- **patched bootloader** talks to the service mode of OpenFGBL or the
-  fgbl-service extension. The tool restarts the device into service mode
-  if it is not there yet.
+- **patched bootloader** (CAN or AirCANnect) talks to OpenFGBL or the
+  fgbl-service extension. The tool restarts the device into service
+  mode if needed.
+- **OpenFGBL service** (BLE) connects to a device already in service mode.
 
-BLE uses the native protocol. Over BLE, `authenticated` apply needs the
-device's OTA key from the key file, the paired device entry or
-`AS11_OTA_KEY`. For `plain` apply requirements, see
-[Air11 flashing](as11/flashing.md#bluetooth-updates).
+With native BLE, `authenticated` apply needs the device's OTA key from
+the key file, `AS11_OTA_KEY` or the paired device entry. For `plain`
+apply requirements, see [Air11 flashing](as11/flashing.md#bluetooth-updates).
 
 SWD runs `run-ocd.sh` once per button with the platform's OpenOCD
 configuration (`airsense` or `as11`), the adapter, one command and `shutdown`.
 The other connections run the tool once per button:
 
-| Button | SWD | UART, AirBridge | Native protocol | Patched bootloader |
-|--------|-----|-----------------|-----------------|--------------------|
+| Button | SWD | UART, AirBridge | Native protocol | Service mode |
+|--------|-----|-----------------|-----------------|--------------|
 | Check device | `identify` | `--info` | [`as11_flash.py identify`](../tools/as11_flash.md#identify) | `service enter` |
 | Dump backup | `dump BACKUP` | `--dump BACKUP` | -- | `service read-flash BACKUP --enter` |
 | Flash | the region's command with `FIRMWARE` | `-f FIRMWARE` and the region | `flash -f FIRMWARE` and the region | `service flash -f FIRMWARE` and the region |
@@ -231,8 +233,34 @@ The other connections run the tool once per button:
 | More | -- | `--dump-eeprom FILE` | -- | `service read-nor FILE --enter` |
 
 Buttons marked `--` are disabled. Flash over SWD verifies the written image.
-The patched bootloader stays in service mode after Check device and Dump
-backup, until Flash or Reset restarts the device.
+If you connect to the bootloader, **Check device** and **Dump backup**
+leave the device in service mode. **Flash** and **Reset** restart it.
+
+#### OpenFGBL over BLE
+
+The device must already run [OpenFGBL](as11/openfgbl.md). Install
+`bleak`, `cryptography` and `dissononce` in the Python that runs
+AirBreaker. On Windows, run this command in PowerShell.
+
+```powershell
+py -3 -m pip install bleak cryptography dissononce
+```
+
+1. Hold Start/Stop while connecting power. Release it when the light
+   alternates white and green.
+2. Select **BLE** and **OpenFGBL service**. In **Device**, enter the
+   full name shown by a Bluetooth scanner (`OpenFGBL-XXXXXXXX`), the
+   device address or an existing Air11 alias.
+3. If you have a [client key](../tools/as11_flash.md#openfgbl-over-ble),
+   select its PEM file under **Service key file**. Leave it blank to use
+   the key saved with [`devices service-key`](../tools/as11_config.md#devices)
+   or a one-time key if none is saved.
+4. Press **Check device**. If the log asks for approval, press and
+   release Start/Stop within 30 seconds.
+
+Each button opens a new connection. With a one-time key, approve each
+connection separately. With a saved key, OpenFGBL remembers the last
+approval until the device restarts.
 
 ### Regions
 
@@ -305,20 +333,19 @@ updates. A factory version number alone does not rule out OpenFGBL.
      [Air10 wiring](wiring.md) or [Air11 connection](as11/connection.md#swd)
    - UART: see [serial connection](serial_connection.md)
    - CAN: see [Air11 CAN connection](as11/connection.md#can)
-   - BLE: [pair the device](as11/connection.md#bluetooth) once from a
-     terminal
+   - BLE: [pair the device](as11/connection.md#bluetooth) for the native
+     protocol or [start OpenFGBL service](#openfgbl-over-ble)
 
    Power the device and select the matching platform and connection in the
    window.
-2. Fill in the connection's fields. For Air11 over CAN or AirCANnect, set
-   **Protocol** to **native (JSON-RPC)** for a factory bootloader, or to
-   **patched bootloader** for OpenFGBL or the fgbl-service extension.
+2. Fill in the [connection's fields](#connections). For Air11, select
+   **native (JSON-RPC)** to use the running application. For service
+   mode, select **patched bootloader** over CAN or AirCANnect, or
+   **OpenFGBL service** over BLE.
 3. Press **Check device** to confirm the connection.
 4. Save a backup with **Dump backup** before flashing. The native protocol
-   cannot read flash. To dump over CAN, Air11 needs OpenFGBL or the
-   fgbl-service extension (see [CAN backup](as11/service_dump.md)) and the
-   **patched bootloader** protocol. Such a backup always holds the full
-   2 MiB, whatever **Region** shows. UART and AirBridge require
+   cannot read flash. An Air11 backup in service mode always holds the
+   full 2 MiB, whatever **Region** shows. UART and AirBridge require
    the [serial dump bootloader](serial_dump.md). The window asks before
    overwriting an existing backup. For an Air11 SWD backup, check the log.
    `WARNING: FGBL is protected` means the backup omits the bootloader.
@@ -328,11 +355,10 @@ updates. A factory version number alone does not rule out OpenFGBL.
    and warns when no backup exists. On Air11, it also warns when the
    backup was not made in this window or has changed since.
    Keep the device and the connection up until the log says `Done`.
-   Over native CAN, AirCANnect or Bluetooth, the log says
-   `Update triggered` instead once the device accepts the update. The
-   device installs it after a restart, so keep it powered until the home
-   screen returns. The Flash step stays without a tick, because the window
-   does not see the result.
+   With **native (JSON-RPC)**, the log says `Update triggered` when the
+   device accepts the update. The device installs it after a restart, so
+   keep it powered until the home screen returns. The Flash step stays
+   without a tick because the window does not see the result.
 6. Over SWD, optionally press **Verify** to compare the device with the file.
    Press **Reset** to restart the device.
 
@@ -350,10 +376,11 @@ the [WSL setup](wsl_setup.md#forward-an-swd-programmer-into-wsl2-optional).
 `run-ocd.sh` attaches the programmer when WSL does not see it yet.
 
 The UART, CAN and BLE tools run with the Python that runs the window, so on
-Windows they open COM ports and Bluetooth directly. That Python needs pyserial
-for UART, AirBridge and serial CAN adapters, and `bleak` and `cryptography`
-for BLE; see [serial adapters](wsl_setup.md#serial-adapters) and
-[Bluetooth for Air11](wsl_setup.md#bluetooth-for-air11).
+Windows they open COM ports and Bluetooth directly. That Python needs
+`pyserial` for UART, AirBridge and serial CAN adapters, and `bleak` and
+`cryptography` for BLE. See [serial adapters](wsl_setup.md#serial-adapters)
+and [Bluetooth for Air11](wsl_setup.md#bluetooth-for-air11).
+[OpenFGBL over BLE](#openfgbl-over-ble) also needs `dissononce`.
 
 For EEPROM restore, OTA containers and other operations, use the command-line
 tools; see [Air10 flashing](flashing.md) and [Air11 flashing](as11/flashing.md).
