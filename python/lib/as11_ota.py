@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import binascii
 import hashlib
+import re
 import struct
 from dataclasses import dataclass, field, replace
 
@@ -19,6 +20,9 @@ PRIMARY_SIZE = 0x58
 DESCRIPTOR_SIZE = 0x50
 PAYLOAD_OFFSET_0005 = PRIMARY_SIZE + DESCRIPTOR_SIZE
 SEGMENT_ENTRY = struct.Struct("<II")
+MAX_SEGMENTS = 255
+FLASH_WORD_SIZE = 32
+ERASED_RUN = re.compile(rb"\xff{%d,}" % FLASH_WORD_SIZE)
 
 OFF_MAGIC = 0x00
 OFF_FORMAT = 0x04
@@ -132,20 +136,58 @@ def regions_in_payload(target: TargetRegion) -> list[tuple[str, int, int]]:
 
 
 def build_segment_table(segments: list[SegmentEntry]) -> bytes:
-    if not 1 <= len(segments) <= 0xFF:
-        raise ValueError(f"0005 segment count must be 1..255, got {len(segments)}")
+    if not 1 <= len(segments) <= MAX_SEGMENTS:
+        raise ValueError(f"segment count must be 1..{MAX_SEGMENTS}, got {len(segments)}")
     return b"".join(SEGMENT_ENTRY.pack(seg.length, seg.flash_start) for seg in segments)
 
 
-def build_0005_rest(target: TargetRegion, payload: bytes) -> tuple[bytes, list[SegmentEntry]]:
-    segments = [SegmentEntry(length=len(payload), flash_start=target.flash_start)]
-    return build_segment_table(segments) + payload, segments
+def payload_segments(target: TargetRegion, payload: bytes) -> list[SegmentEntry]:
+    """Omit erased runs containing at least one complete, aligned flash word."""
+    if not payload:
+        raise ValueError("empty OTA payload")
+    base = target.flash_start
+    first, last = 0, len(payload)
+    gaps = []
+    for run in ERASED_RUN.finditer(payload):
+        start, end = run.span()
+        word_start = start + (-(base + start) % FLASH_WORD_SIZE)
+        if word_start + FLASH_WORD_SIZE > end:
+            continue
+        if start == 0:
+            first = end
+        elif end == len(payload):
+            last = start
+        else:
+            gaps.append((start, end))
+
+    # An entirely erased target still needs one segment.
+    if first == last:
+        first = 0
+
+    # Only interior gaps cost a table entry. Keep the largest ones in address order.
+    if len(gaps) >= MAX_SEGMENTS:
+        gaps.sort(key=lambda gap: gap[1] - gap[0], reverse=True)
+        gaps = sorted(gaps[:MAX_SEGMENTS - 1])
+
+    segments = []
+    for start, end in gaps:
+        segments.append(SegmentEntry(start - first, base + first, first))
+        first = end
+    segments.append(SegmentEntry(last - first, base + first, first))
+    return segments
+
+
+def build_segmented_payload(target: TargetRegion, payload: bytes) -> tuple[bytes, int]:
+    segments = payload_segments(target, payload)
+    data = memoryview(payload)
+    chunks = [data[seg.data_offset:seg.data_end] for seg in segments]
+    return b"".join([build_segment_table(segments), *chunks]), len(segments)
 
 
 def parse_segments(rest: bytes, count: int, *, table_offset: int) -> dict:
     """Decode entries in file order, retaining the declared ranges even for partial files."""
     table_size = count * SEGMENT_ENTRY.size
-    table_ok = 1 <= count <= 0xFF and table_size <= len(rest)
+    table_ok = 1 <= count <= MAX_SEGMENTS and table_size <= len(rest)
     segments = []
     data_cursor = 0
 
@@ -208,7 +250,7 @@ def build_descriptor(target: TargetRegion, rest: bytes,
                      segment_count: int) -> bytes:
     if len(primary_header) != PRIMARY_SIZE:
         raise ValueError(f"primary header must be {PRIMARY_SIZE} bytes")
-    if not 1 <= segment_count <= 0xFF:
+    if not 1 <= segment_count <= MAX_SEGMENTS:
         raise ValueError(f"0005 segment count out of range: {segment_count}")
     if len(public_key_digest) != 32:
         raise ValueError("expected a 32-byte FGBL public-key digest")
@@ -231,14 +273,14 @@ def build_0005(target: TargetRegion, payload: bytes, *,
                fgbl_appl_compatibility_fingerprint: int,
                public_key_digest: bytes) -> bytes:
     primary = build_primary_header(fmt=FORMAT_0005, component=PACIFIC_FG)
-    rest, segments = build_0005_rest(target, payload)
+    rest, segment_count = build_segmented_payload(target, payload)
     descriptor = build_descriptor(
         target, rest,
         primary_header=primary,
         conf_appl_compatibility_fingerprint=conf_appl_compatibility_fingerprint,
         fgbl_appl_compatibility_fingerprint=fgbl_appl_compatibility_fingerprint,
         public_key_digest=public_key_digest,
-        segment_count=len(segments),
+        segment_count=segment_count,
     )
     return primary + descriptor + rest
 
