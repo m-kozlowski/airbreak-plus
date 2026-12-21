@@ -15,7 +15,7 @@ formats.
 - [Retrieving the local OTA key](#retrieving-the-local-ota-key)
 - [Common primary header](#common-primary-header)
 - [Format 0005](#format-0005)
-- [0005 targets](#0005-targets)
+- [PacificFG targets and segments](#pacificfg-targets-and-segments)
 - [0005 compatibility fingerprints](#0005-compatibility-fingerprints)
 - [Format 0006](#format-0006)
   - [PacificFG signed container](#pacificfg-signed-container)
@@ -89,7 +89,10 @@ The local upload path and cloud-style path converge on a staged file in NOR:
 nor:2:\UPGRADE\Upgrade.abc
 ```
 
-`CheckUpgradeFile` verifies this staged file against the supplied SHA-256.
+The first four bytes give the container length as a little-endian
+integer. The container starts at `OTA!` immediately after this prefix.
+`CheckUpgradeFile` hashes exactly the declared number of bytes, excluding
+the prefix and any unused space at the end of the NOR file.
 
 ## Hash and authentication
 
@@ -170,7 +173,9 @@ Explicit command-line keys still take precedence.
 
 ## Common primary header
 
-Both known OTA formats start with a 0x58-byte primary header:
+Both formats start with a `0x58`-byte primary header. Container offsets
+start at the `OTA!` magic. Integer fields in the descriptors and segment
+tables are little-endian.
 
 | Offset | Size | Field |
 |--------|------|-------|
@@ -206,7 +211,7 @@ Secondary descriptor:
 | Offset | Size | Meaning |
 |--------|------|---------|
 | `0x00` | 4 | marker, must be `1` |
-| `0x04` | 4 | target code: `CONF`, `APPL`, `APCX`, `FGBL`, or `FGCB` |
+| `0x04` | 4 | ASCII [target code](#pacificfg-targets-and-segments) |
 | `0x08` | 4 | CONF/APPL compatibility fingerprint |
 | `0x0c` | 4 | FGBL/APPL compatibility fingerprint |
 | `0x10` | 32 | FGBL public-key SHA-256 digest for 2.1.0; zero for 1.1.0. The first 4 bytes are the little-endian `_SKF` value |
@@ -216,22 +221,14 @@ Secondary descriptor:
 | `0x48` | 4 | segment count, required `1..0xff` for apply |
 | `0x4c` | 4 | CRC32 over primary header plus descriptor bytes `0x00..0x4b` |
 
-The rest begins with a segment table:
-
-```text
-rest = segment_count * {u32 length, u32 flash_start} || segment_data
-```
-
-Each segment destination is an absolute STM32 flash address. Segment data is
-the concatenation of the segment payloads.
-
 The application-side verifier can accept a descriptor with segment count 0 if
 the rest CRC matches, but the lower apply path has no segment to write. Valid
 containers should use at least one segment.
 
-## 0005 targets
+## PacificFG targets and segments
 
-Both `PacificFG` formats use the same target codes and flash ranges.
+Both `0005` and `0006` use the same target codes and flash ranges.
+The end address is exclusive.
 
 | Code | Flash range | Size | Meaning |
 |------|-------------|------|---------|
@@ -241,8 +238,25 @@ Both `PacificFG` formats use the same target codes and flash ranges.
 | `APCX` | `0x08020000..0x08200000` | `0x1e0000` | `CONF` plus `APPL` |
 | `FGCB` | `0x08000000..0x08200000` | `0x200000` | complete internal flash |
 
-Region CRC16-CCITT values are separate from the container CRC32 checksums.
-The offsets below are relative to the start of the full flash image.
+The rest of the container consists of the segment table followed by
+the segment data in table order. Each entry gives the byte length and
+absolute STM32 flash address of one segment.
+
+```text
+rest = segment_count * {u32 length, u32 flash_start} || segment_data
+rest_length = 8 * segment_count + sum(segment lengths)
+```
+
+Segments can cover less than the full target. Gaps represent erased
+bytes (`0xff`). A segment can span a region boundary within the target,
+such as the end of CONF and the start of APPL in an APCX update.
+OpenFGBL accepts segments in any order if they are nonempty, disjoint
+and entirely within the target.
+
+The `0005` payload CRC32 and the `0006` signature cover the table and
+data in file order, including any `0xff` bytes stored in the segments.
+Region checks cover the reconstructed flash contents, including gaps.
+The CRC16-CCITT offsets below are relative to the full flash image.
 
 | Region | CRC coverage |
 |--------|--------------|
@@ -318,24 +332,26 @@ For `AlarmModule`, Air11 forwards the staged file using the module's
 
 ### PacificFG signed container
 
-Stock FGBL 2.1.0 reads a `0x248`-byte secondary header containing the
-signature and descriptor. Offsets start at the `OTA!` magic.
+The `0x248`-byte secondary header contains a 512-byte signature followed
+by a `0x48`-byte descriptor. Offsets below are relative to `OTA!`.
 
 | Offset | Size | Field |
 |--------|------|-------|
-| `0x000` | `0x58` | Primary header with component `PacificFG` |
+| `0x000` | `0x58` | Primary header with `OTA!0006` and NUL-padded `PacificFG` |
 | `0x058` | `0x200` | RSA-PSS signature |
-| `0x258` | `0x48` | Signed descriptor |
-| `0x2a0` | remaining bytes | Segment table and data in file order |
+| `0x258` | 4 | Descriptor marker, must be `1` |
+| `0x25c` | 4 | ASCII [target code](#pacificfg-targets-and-segments) |
+| `0x260` | `0x38` | Opaque signed metadata |
+| `0x298` | 4 | Rest length in bytes, including the segment table |
+| `0x29c` | 4 | Segment count (`1..255`) |
+| `0x2a0` | `8 * segment_count` | Segment table |
+| `0x2a0 + 8 * segment_count` | remaining bytes | Segment data in table order |
 
-The descriptor starts with a 32-bit marker (`1`) and a four-byte ASCII
-[target code](#0005-targets). Its final two 32-bit words give the combined
-length of the segment table and data, then the segment count. The table
-uses the same length and address pairs as [format 0005](#format-0005).
-
-Before erasing flash, the updater verifies RSA-PSS/SHA-256 with its
-embedded public key. The signed range starts at `0x258` and includes the
-entire descriptor, segment table and data through the end of the container.
+The container length is `0x2a0 + rest_length`. The signature covers
+every byte from `0x258` to the end of the container, including the
+descriptor, segment table and data. RSA-PSS uses a 4096-bit key,
+SHA-256, MGF1 with SHA-256 and a 32-byte salt. Format `0006` has no
+container CRC32 fields.
 
 Both descriptors start with a `0x40`-byte prefix containing the marker,
 target and 56 bytes of metadata. In [`0005`](#format-0005) the metadata
@@ -361,8 +377,11 @@ checks the signatures of the installed APPL and CONF, including regions
 outside the update target.
 
 [OpenFGBL policy](patch_airbreak_info.md#openfgbl-version-and-policy)
-controls the `0006` container signature requirement, the CONF and APPL
-signature requirement and whether each format permits `FGBL` and `FGCB`.
+controls container and region signatures independently.
+`REQUIRE_OTA0006_SIGNATURE` applies to the container.
+`REQUIRE_APCX_SIGNATURES` applies to CONF and APPL. OpenFGBL accepts
+each signature from any trusted key. `DISALLOW_OTA0005_FGBL` and
+`DISALLOW_OTA0006_FGBL` each block `FGBL` and `FGCB` for their format.
 
 ## Error codes
 
