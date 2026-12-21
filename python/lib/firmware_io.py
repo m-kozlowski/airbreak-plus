@@ -1,6 +1,7 @@
 """Shared firmware file I/O, block identifiers and CRC checks."""
 
 import binascii
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import tempfile
@@ -36,14 +37,15 @@ def block_crc(block):
     return stored, computed, stored == computed
 
 
-def write_output(path, data, overwrite=False):
-    """Publish a complete file atomically, without clobbering by default."""
+@contextmanager
+def open_output(path, overwrite=False):
+    """Stream to a temporary file and publish it atomically on success."""
     path = Path(path)
     name = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, prefix='.' + path.name + '.', delete=False) as handle:
             name = handle.name
-            handle.write(data)
+            yield handle
             handle.flush()
             os.fsync(handle.fileno())
         if overwrite:
@@ -53,6 +55,12 @@ def write_output(path, data, overwrite=False):
     finally:
         if name and os.path.exists(name):
             os.unlink(name)
+
+
+def write_output(path, data, overwrite=False):
+    """Publish a complete file atomically, without clobbering by default."""
+    with open_output(path, overwrite=overwrite) as handle:
+        handle.write(data)
 
 
 def paths_alias(a, b):

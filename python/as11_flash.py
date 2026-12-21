@@ -99,7 +99,7 @@ from lib.as11_patch_versions import (  # noqa: E402
     AS11_OTA_COMPATIBILITY_FINGERPRINT_PRESETS,
     AS11_OTA_FGBL_COMPATIBILITY_FINGERPRINTS,
 )
-from lib.firmware_io import ImageError, block_crc, paths_alias, read_file, write_output  # noqa: E402
+from lib.firmware_io import ImageError, block_crc, open_output, paths_alias, read_file, write_output  # noqa: E402
 
 
 log = logging.getLogger("as11.flash")
@@ -1936,7 +1936,13 @@ def _service_read_to_file(client, target: int, target_name: str,
         flush=True,
     )
 
-    with output.open("wb") as stream:
+    destination = output.resolve()
+    if destination.exists() and not destination.is_file():
+        # Pipes and devices must be written in place.
+        sink = destination.open("wb")
+    else:
+        sink = open_output(destination, overwrite=True)
+    with sink as stream:
         for chunk in client.iter_read(
                 target, offset, length, timeout=timeout):
             stream.write(chunk)
@@ -1953,6 +1959,8 @@ def _service_read_to_file(client, target: int, target_name: str,
                     flush=True,
                 )
                 next_report = now + 1.0
+        if done != length:
+            raise FramingError(f"service read returned {done} bytes, expected {length}")
 
     elapsed = max(time.monotonic() - started, 0.001)
     print(
