@@ -108,7 +108,7 @@ log = logging.getLogger("as11.flash")
 _FORCE_CRC_HELP = "allow a block CRC16 mismatch"
 _FORCE_OTA_HELP = (
     _FORCE_CRC_HELP + ". Warn on bootloader replacement policy conflicts and CONF/APPL signature errors. "
-    "Required OTA!0006 container signatures are still checked. "
+    "FGBL protection and required OTA!0006 container signatures are still checked. "
     "Stock FGBL 2.1 checks signatures after programming and may fail to boot."
 )
 _FORCE_CONTAINER_HELP = _FORCE_OTA_HELP + " Also treat selected container errors, including CRC32 mismatches, as warnings."
@@ -276,17 +276,17 @@ def read_rpc_boot_info(t: Transport, device: RunningBootloader) -> RunningBootlo
     try:
         resp = t.rpc("Get", ["_SBA", "_SKF", "_SBE"], timeout=10.0)
     except Exception as e:
-        log.warning("Get(_SBA,_SKF) failed: %s", e)
+        log.warning("Get(_SBA,_SKF,_SBE) failed: %s", e)
         return device
     result = resp.get("result")
     # InvalidObject keeps the successful selectors in error.data.
     error = resp.get("error")
     if isinstance(error, dict) and error.get("code") == -11201:
         partial = error.get("data")
-        if isinstance(partial, dict) and partial.get("InvalidObjects") == ["_SBE"]:
+        if isinstance(partial, dict) and "_SBA" in partial:
             result = partial
     if not isinstance(result, dict):
-        log.warning("Get(_SBA,_SKF) returned unexpected shape: %r", result)
+        log.warning("Get(_SBA,_SKF,_SBE) returned unexpected shape: %r", result)
         return device
 
     available = result.get("_SBA")
@@ -604,7 +604,8 @@ def resolve_descriptor_fingerprints(
             "compatibility fingerprints.")
 
     if security is None and device is not None:
-        if device.primary_skf is None and device.boot_info_available is not False:
+        # A bootloader update must use the same boot information checked before transfer.
+        if "FGBL" not in target.blocks and device.primary_skf is None and device.boot_info_available is not False:
             device = read_rpc_boot_info(transport, device)
         # Only the descriptor uses zero when APPL has no boot information.
         security = 0 if device.boot_info_available is False else device.primary_skf
@@ -1207,7 +1208,8 @@ def read_rpc_bootloader(t: Transport, update: OtaUpdate) -> RunningBootloader:
     device = RunningBootloader("rpc", build_id=build_id, compatibility_id=identifier)
     boot = require_known_bootloader(device)
     target = update.payload.target
-    if update.format == FORMAT_0006 and boot.accepts_ota0006:
+    replacing = "FGBL" in target.blocks
+    if replacing or (update.format == FORMAT_0006 and boot.accepts_ota0006):
         device = read_rpc_boot_info(t, device)
     if boot is OPENFGBL:
         raw = fetch_firmware_value(t, "OpenFgblPolicy")
@@ -1225,24 +1227,18 @@ def read_rpc_bootloader(t: Transport, update: OtaUpdate) -> RunningBootloader:
             fgbl_replacement=openfgbl_replacement(policy),
             ota0006_signature_policy="required" if ota_signature else "not_required",
         )
-        if update.format == FORMAT_0005 and device.apcx_signatures_required and target.code != "FGBL":
-            return read_rpc_boot_info(t, device)
-    elif update.format == FORMAT_0005 and "FGBL" not in target.blocks and boot.signed_blocks:
+    if update.format == FORMAT_0005 and not replacing and (boot.signed_blocks or device.apcx_signatures_required):
         return read_rpc_boot_info(t, device)
     return device
 
 
-def read_service_bootloader(client, info, timeout: float, target: TargetRegion) -> RunningBootloader:
+def read_service_bootloader(client, info, timeout: float) -> RunningBootloader:
     """Reuse the connection probe or read a fresh identity for a session command."""
     info = info or client.info(timeout=timeout)
-    device = RunningBootloader("service", build_id=info.fgbl_build_id)
-    boot = require_known_bootloader(device)
-    if "FGBL" in target.blocks and not boot.signed_blocks:
-        return device
     security = client.security_info(timeout=timeout)
     digest = security.public_key_sha256
-    return replace(
-        device,
+    return RunningBootloader(
+        "service", build_id=info.fgbl_build_id,
         security_enabled=security.security_enabled,
         fgbl_secure=security.fgbl_secure,
         primary_skf=fgbl_skf(digest) if digest is not None else None,
@@ -1275,6 +1271,31 @@ def require_integrity(checks: dict[str, Air11Integrity], *, label: str, allow_cr
             log.warning("--force: %s: %s. %s", name, result, warning)
 
 
+def verify_fgbl_protection(device: RunningBootloader, image_id: str | None) -> None:
+    """Check the running writer and the incoming bootloader's handoff to APPL."""
+    protected = device.protection_active
+    if protected is False:
+        return
+
+    running = as11_bootloader(device.bid, require_known_version=True)
+    if protected is True and running is not None and running.can_write_protected_fgbl is False:
+        raise SystemExit(f"{device.bid} refuses to replace FGBL while MCU SECURITY is enabled")
+
+    incoming = as11_bootloader(image_id, require_known_version=True)
+    if incoming is None:
+        raise SystemExit(f"Cannot confirm secure-area handoff for {image_id or 'unknown bootloader'} "
+                         "while flash protection may be active")
+    if protected is None:
+        if not incoming.supports_secure_area_handoff and (running is None or running.supports_secure_area_handoff):
+            raise SystemExit(f"Cannot downgrade to FGBL {image_id} until the service confirms flash protection is off")
+        log.warning("Could not confirm flash protection is off before replacing FGBL")
+        return
+    if not incoming.supports_secure_area_handoff:
+        raise SystemExit(f"FGBL {image_id} does not support secure-area handoff to APPL")
+    if running is None or running.can_write_protected_fgbl is None:
+        log.warning("Flash protection is active. It is unknown whether %s can write FGBL.", device.bid)
+
+
 def verify_device_payload(device: RunningBootloader, checked: CheckedPayload, *,
                           allow_crc_mismatch: bool = False,
                           signatures: SignaturePolicy = SignaturePolicy.ENFORCE) -> None:
@@ -1283,6 +1304,7 @@ def verify_device_payload(device: RunningBootloader, checked: CheckedPayload, *,
     boot = device.profile
     if "FGBL" in target.blocks:
         image_id = checked.checks["FGBL"].boot_id
+        verify_fgbl_protection(device, image_id)
         if target.layout != boot.layout:
             raise SystemExit(f"flash layout mismatch: device runs {bid}, image has {image_id}")
         if bid != image_id:
@@ -1335,12 +1357,10 @@ def verify_openfgbl_ota(device: RunningBootloader, checked: CheckedPayload, *, f
             log.warning("%s signature matches a local key. RPC cannot confirm whether %s trusts it.", name, bid)
 
 
-def verify_ota0006(device: RunningBootloader, target: TargetRegion, result: Air11Integrity) -> None:
+def verify_ota0006(device: RunningBootloader, result: Air11Integrity) -> None:
     """The running bootloader authenticates the file, including its own replacement."""
     if not device.profile.accepts_ota0006:
         raise SystemExit(f"FGBL {device.bid} does not accept OTA!0006")
-    if "FGBL" in target.blocks and device.fgbl_secure:
-        raise SystemExit(f"{target.code}: the device reported a protected FGBL at boot")
     if device.profile is OPENFGBL:
         if device.ota0006_signature_policy == "not_required":
             return
@@ -1366,7 +1386,7 @@ def verify_device_update(device: RunningBootloader, update: OtaUpdate, *, force:
     target = checked.target
     signatures = SignaturePolicy.ENFORCE
     if update.format == FORMAT_0006:
-        verify_ota0006(device, target, update.info["container_check"])
+        verify_ota0006(device, update.info["container_check"])
     elif "FGBL" in target.blocks and not boot.accepts_fgbl_ota0005:
         # Stock APPL can report the same BID and SKF for OpenFGBL and stock.
         if not force:
@@ -1384,7 +1404,7 @@ def verify_device_update(device: RunningBootloader, update: OtaUpdate, *, force:
 
 
 def verify_service_update(device: RunningBootloader, checked: CheckedPayload, *, force: bool) -> None:
-    boot = device.profile
+    boot = require_known_bootloader(device)
     replacing = "FGBL" in checked.target.blocks
     if replacing:
         enforced = device.boot_signatures_enforced if boot.signed_blocks else False
@@ -1612,7 +1632,7 @@ def _run_service_command(client, args, service_flash, info=None) -> bool:
         from as11_service import MAX_WRITE_DATA
 
         target_region = service_flash.target
-        device = read_service_bootloader(client, info, args.timeout, target_region)
+        device = read_service_bootloader(client, info, args.timeout)
         verify_service_update(device, service_flash, force=args.force)
         (service_target, _target_name, target_start, target_size,
          erase_size, program_size) = _service_storage("flash")
@@ -1689,9 +1709,21 @@ def _run_service_command(client, args, service_flash, info=None) -> bool:
             args.service_cmd.removeprefix("write-"), args.selection
         )
 
+        source: Path | bytes = Path(args.file)
+        if args.service_cmd == "write-flash" and offset < TARGETS["FGBL"].flash_end:
+            # The first sector starts at file offset zero for both range and full images.
+            if not source.is_file():
+                raise SystemExit(f"write input is not a file: {source}")
+            with source.open("rb") as stream:
+                source = stream.read(target_size + 1)
+            if len(source) > target_size:
+                raise SystemExit(f"Flash input exceeds {target_size} bytes")
+            device = read_service_bootloader(client, info, args.timeout)
+            verify_fgbl_protection(device, as11_boot_id(source[:TARGETS["FGBL"].size]))
+
         _service_write(
             client, target, target_name, offset, length,
-            Path(args.file), target_start=target_start,
+            source, target_start=target_start,
             target_size=target_size, erase_size=erase_size,
             program_size=program_size,
             max_write_data=MAX_WRITE_DATA,
@@ -2290,6 +2322,8 @@ def report_dry_run(update: OtaUpdate) -> None:
         print("Device checks pending: installed bootloader ID, flash layout and support for bootloader updates in OTA!0005.")
     else:
         print("Device checks pending: installed bootloader ID, flash layout and required signing key (SKF).")
+    if "FGBL" in update.payload.checks:
+        print("FGBL protection status is unavailable offline.")
     if update.payload.target.code == "FGBL":
         print("The installed CONF and APPL are unavailable for verification.")
 

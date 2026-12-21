@@ -53,6 +53,7 @@ class Air11Bootloader:
     accepts_ota0006: bool
     supports_secure_area_handoff: bool
     public_key_offset: int | None = None
+    can_write_protected_fgbl: bool | None = None
 
     def public_key_sha256(self, fgbl):
         """Check the stored digest of the RSA modulus and exponent in FGBL."""
@@ -81,7 +82,8 @@ AS11_BOOTLOADERS = {
 OPENFGBL = Air11Bootloader(
     bid_offset=0x4024, layout=AS11_LAYOUT,
     crc_blocks=AS11_BLOCK_NAMES, signed_blocks=(),
-    accepts_fgbl_ota0005=True, accepts_ota0006=True, supports_secure_area_handoff=False)
+    accepts_fgbl_ota0005=True, accepts_ota0006=True, supports_secure_area_handoff=True,
+    can_write_protected_fgbl=False)
 
 
 def openfgbl_version(identifier):
@@ -104,8 +106,12 @@ def openfgbl_policy(fgbl):
         raise ImageError(f"invalid OpenFGBL manifest: {exc}") from exc
 
 
-def as11_bootloader(bid):
-    if openfgbl_version(bid) is not None:
+def as11_bootloader(bid, *, require_known_version=False):
+    """OpenFGBL's image layout is shared, but protection checks need a verified release."""
+    version = openfgbl_version(bid)
+    if version is not None:
+        if require_known_version and version not in ((0, 11, 0), (0, 12, 0)):
+            return None
         return OPENFGBL
     return AS11_BOOTLOADERS.get(bid)
 
@@ -141,6 +147,15 @@ class RunningBootloader:
     @property
     def profile(self) -> Air11Bootloader | None:
         return as11_bootloader(self.bid)
+
+    @property
+    def protection_active(self) -> bool | None:
+        """Only the service can confirm MCU SECURITY is off. RPC reports FGBL coverage at boot."""
+        if self.security_enabled or self.fgbl_secure:
+            return True
+        if self.security_enabled is False and self.fgbl_secure is False:
+            return False
+        return None
 
 
 def as11_has_fgbl(data):
