@@ -166,9 +166,14 @@ as11_flash.py build --full patched.bin --block fgcb -o full.abc
 info ABC
 ```
 
-Show the target, compatibility fingerprints, segment offsets, flash
-destinations and CRC results. Trailing bytes outside the declared container
-are reported separately.
+Show the target, segment offsets, flash destinations and firmware block
+checks. Trailing bytes outside the declared container are reported
+separately.
+
+For `0005`, show the compatibility fingerprints and container CRCs.
+For [`0006` PacificFG](../as11/ota_protocol.md#pacificfg-signed-container),
+show the signed metadata in hex and the container signature result for
+each public key in `keys/fgbl/`.
 
 ### extract
 
@@ -176,9 +181,9 @@ are reported separately.
 extract ABC -o BIN [--block NAME | --segment INDEX] [--base BIN] [--overwrite]
 ```
 
-Extract firmware or a raw segment from a `0005` container. The default
-output is a 2 MiB image with segments at their flash addresses and gaps
-filled with `0xFF`.
+Extract firmware or a raw segment from a `0005` or `0006` PacificFG
+container. The default output is a 2 MiB image with segments at their
+flash addresses and gaps filled with `0xFF`.
 
 | Option | Meaning |
 |--------|---------|
@@ -191,8 +196,8 @@ filled with `0xFF`.
 | Input | Result |
 |-------|--------|
 | APCX without `--base` | A full image has an empty FGBL. Use `--block APCX` for CONF and APPL only |
-| Partial container | Missing data in the selection is an error. Block CRCs are checked even when the payload CRC is unavailable |
-| CRC mismatch | Warning. Extracted bytes are unchanged |
+| Partial container | Missing data in the selection is an error. Available blocks are checked independently |
+| Container CRC mismatch or unverified container signature | Warning. Extracted bytes are unchanged |
 | Trailing bytes | Excluded from the output |
 
 ```sh

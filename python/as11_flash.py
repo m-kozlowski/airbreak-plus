@@ -89,7 +89,7 @@ from lib.as11_firmware import (  # noqa: E402
 )
 from lib.as11_openfgbl import OpenFgblPolicy  # noqa: E402
 from lib.as11_ota import (  # noqa: E402
-    FORMAT_0005, MAGIC, PACIFIC_FG, TARGETS, TargetRegion, build_0005, extract_firmware,
+    FORMAT_0005, FORMAT_0006, MAGIC, PACIFIC_FG, TARGETS, TargetRegion, build_0005, extract_firmware,
     parse_container, reconstruct_image, regions_in_payload, target_for_container, validate_segment_table,
 )
 from lib.as11_patch_versions import (  # noqa: E402
@@ -580,9 +580,21 @@ def container_payload(data: bytes, info: dict) -> CheckedPayload:
     return check_payload(extract_firmware(data, info, target), target)
 
 
+def check_container_signature(data: bytes, info: dict) -> Air11Integrity:
+    """Check the signed file bytes independently of the bootloader in the payload."""
+    if len(data) < info["container_size"]:
+        return Air11Integrity(None, None, True, {}, ("incomplete container",))
+    verifier = Air11Verifier(None)
+    signed = data[info["signed_offset"]:info["container_size"]]
+    signatures = verifier.verify_signature(signed, info["signature"])
+    return Air11Integrity(None, None, True, signatures, tuple(verifier.key_errors))
+
+
 def inspect_container(data: bytes) -> dict:
     """Include diagnostic checks where the container can be reconstructed."""
     info = parse_container(data)
+    if info["format"] == FORMAT_0006:
+        info["container_check"] = check_container_signature(data, info)
     if info["segment_table_ok"] and info["segment_data_len_ok"]:
         try:
             checked = container_payload(data, info)
@@ -608,26 +620,31 @@ def print_info(info: dict, path: str | None = None) -> None:
         print(f"Trailing data: {info['trailing_size']} bytes outside the container")
     elif info['file_size'] < info['container_size']:
         print(f"Missing data:  {info['container_size'] - info['file_size']} bytes")
+    print(f"Code:          {info['code']}  marker={info['marker']}")
     if info["format"] == FORMAT_0005:
-        print(f"Code:          {info['code']}  marker={info['marker']}")
         print("Compatibility: "
               f"CONF/APPL=0x{info['conf_appl_compatibility_fingerprint']:08X}  "
               f"FGBL/APPL=0x{info['fgbl_appl_compatibility_fingerprint']:08X}")
         print("FG security:   "
               f"0x{info['fg_security_fingerprint']:08x}")
-        print(f"Segment count: {info['segment_count']}")
-        table_tag = "ok" if info["segment_table_ok"] else "INVALID"
-        data_tag = "ok" if info["segment_data_len_ok"] else "MISMATCH"
-        print(f"Segments:      table={info['segment_table_size']} B {table_tag}; "
-              f"data={info.get('segment_data_size')} B {data_tag}")
-        for index, seg in enumerate(info["segments"]):
-            print(f"  [{index:02d}] file=0x{seg.data_offset:08X} len=0x{seg.length:08X} "
-                  f"dest=0x{seg.flash_start:08X}..0x{seg.flash_end:08X}")
+    else:
+        print(f"Metadata:      {info['metadata'].hex()}")
+    print(f"Segment count: {info['segment_count']}")
+    table_tag = "ok" if info["segment_table_ok"] else "INVALID"
+    data_tag = "ok" if info["segment_data_len_ok"] else "MISMATCH"
+    print(f"Segments:      table={info['segment_table_size']} B {table_tag}; "
+          f"data={info.get('segment_data_size')} B {data_tag}")
+    for index, seg in enumerate(info["segments"]):
+        print(f"  [{index:02d}] file=0x{seg.data_offset:08X} len=0x{seg.length:08X} "
+              f"dest=0x{seg.flash_start:08X}..0x{seg.flash_end:08X}")
+    if info["format"] == FORMAT_0005:
         print(f"Rest CRC:      0x{info['payload_crc']:08X}  "
               f"({'ok' if info['payload_crc_ok'] else 'MISMATCH, desc says 0x'+format(info['expected_payload_crc'],'08X')})")
         print(f"Desc CRC:      0x{info['descriptor_crc']:08X}  "
               f"({'ok' if info['descriptor_crc_ok'] else 'MISMATCH, desc says 0x'+format(info['expected_desc_crc'],'08X')})")
         print(f"Desc CRC span: primary[0:0x58] + descriptor[0:0x4c]")
+    elif "container_check" in info:
+        print(f"Container:     {info['container_check']}")
 
     for name, result in info.get("checks", {}).items():
         print(f"  {name}: {result}")
@@ -1961,12 +1978,17 @@ def cmd_extract(args) -> int:
             result = verifier.check(name, payload[off:off + size])
             print(f"  {name}: {result}")
 
-    for name in ('descriptor', 'payload'):
-        if name == 'payload' and info['file_size'] < info['container_size']:
-            print('Warning: incomplete container; payload CRC cannot be verified.', file=sys.stderr)
-            continue
-        if not info[name + '_crc_ok']:
-            print(f'Warning: {name} CRC mismatch; extracting unchanged bytes.', file=sys.stderr)
+    if info["format"] == FORMAT_0006:
+        result = check_container_signature(data, info)
+        if not result.matches_any_key:
+            print(f"Warning: container {result}.", file=sys.stderr)
+    else:
+        for name in ('descriptor', 'payload'):
+            if name == 'payload' and info['file_size'] < info['container_size']:
+                print('Warning: incomplete container; payload CRC cannot be verified.', file=sys.stderr)
+                continue
+            if not info[name + '_crc_ok']:
+                print(f'Warning: {name} CRC mismatch; extracting unchanged bytes.', file=sys.stderr)
     write_output(args.output, payload, overwrite=args.overwrite)
     print(f'Wrote {args.output} ({len(payload)} bytes; {label})')
     if info['trailing_size']:
@@ -2098,6 +2120,8 @@ def cmd_apply(args) -> int:
 
 def validate_container(data: bytes, info: dict, path: str, *, force: bool) -> CheckedPayload:
     """Check a local OTA file before opening a transport."""
+    if info["format"] != FORMAT_0005:
+        raise SystemExit(f"{path}: upload and apply support only OTA!0005 containers")
     if not info["magic_ok"]:
         raise SystemExit(f"{path}: bad magic {info['magic']!r}, expected {MAGIC!r}")
     try:

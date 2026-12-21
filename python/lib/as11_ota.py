@@ -16,9 +16,12 @@ from .as11_firmware import (
 
 MAGIC = b"OTA!"
 FORMAT_0005 = b"0005"
+FORMAT_0006 = b"0006"
 PRIMARY_SIZE = 0x58
-DESCRIPTOR_SIZE = 0x50
-PAYLOAD_OFFSET_0005 = PRIMARY_SIZE + DESCRIPTOR_SIZE
+DESCRIPTOR_SIZE_0005 = 0x50
+PAYLOAD_OFFSET_0005 = PRIMARY_SIZE + DESCRIPTOR_SIZE_0005
+DESCRIPTOR_OFFSET_0006 = PRIMARY_SIZE + 512
+PAYLOAD_OFFSET_0006 = DESCRIPTOR_OFFSET_0006 + 0x48
 SEGMENT_ENTRY = struct.Struct("<II")
 MAX_SEGMENTS = 255
 FLASH_WORD_SIZE = 32
@@ -254,7 +257,7 @@ def build_descriptor(target: TargetRegion, rest: bytes,
         raise ValueError(f"0005 segment count out of range: {segment_count}")
     if len(public_key_digest) != 32:
         raise ValueError("expected a 32-byte FGBL public-key digest")
-    desc = bytearray(DESCRIPTOR_SIZE)
+    desc = bytearray(DESCRIPTOR_SIZE_0005)
     put_u32(desc, 0x00, 1)
     desc[0x04:0x08] = target.code.encode("ascii")
     put_u32(desc, 0x08, conf_appl_compatibility_fingerprint)
@@ -288,7 +291,7 @@ def build_0005(target: TargetRegion, payload: bytes, *,
 def target_for_container(info: dict, *, base=None, layout=AS11_LAYOUT) -> TargetRegion | None:
     """Resolve the OTA target against the incoming or retained flash layout."""
     target = TARGETS.get(info.get("code"))
-    if info["format"] != FORMAT_0005 or target is None:
+    if target is None:
         return None
     if "FGBL" in target.blocks:
         layout = info.get("layout", layout)
@@ -298,7 +301,7 @@ def target_for_container(info: dict, *, base=None, layout=AS11_LAYOUT) -> Target
 
 
 def parse_container(data: bytes) -> dict:
-    """Decode the OTA header and segment table, including their stored and computed CRCs."""
+    """Decode the OTA header, integrity fields and segment table in file order."""
     if len(data) < PRIMARY_SIZE:
         raise ValueError(f"file too short for OTA container: {len(data)} bytes")
     primary = data[:PRIMARY_SIZE]
@@ -307,51 +310,66 @@ def parse_container(data: bytes) -> dict:
     comp_raw = primary[OFF_COMPONENT:OFF_COMPONENT + COMPONENT_LEN]
     component = comp_raw.split(b"\x00", 1)[0].decode("ascii", "replace")
 
-    info = {
-        "file_size":  len(data),
-        "file_sha256": hashlib.sha256(data).digest(),
-        "magic":      magic,
-        "magic_ok":   magic == MAGIC,
-        "format":     fmt,
-        "component":  component,
-    }
+    if fmt == FORMAT_0005:
+        descriptor_offset = PRIMARY_SIZE
+        payload_offset = PAYLOAD_OFFSET_0005
+    elif fmt == FORMAT_0006:
+        if comp_raw != PACIFIC_FG.encode("ascii").ljust(COMPONENT_LEN, b"\x00"):
+            raise ValueError(f"unsupported OTA!0006 component {comp_raw!r}; expected PacificFG")
+        descriptor_offset = DESCRIPTOR_OFFSET_0006
+        payload_offset = PAYLOAD_OFFSET_0006
+    else:
+        raise ValueError(f"unsupported OTA format {fmt!r}; expected 0005 or 0006")
+    if len(data) < payload_offset:
+        raise ValueError(f"{fmt.decode('ascii')} container too short: {len(data)} bytes")
 
-    if fmt != FORMAT_0005:
-        raise ValueError(
-            f"unsupported OTA format {fmt!r}; expected {FORMAT_0005!r}")
-    if len(data) < PAYLOAD_OFFSET_0005:
-        raise ValueError(f"0005 container too short: {len(data)} bytes")
-    descriptor = data[PRIMARY_SIZE:PAYLOAD_OFFSET_0005]
+    descriptor = data[descriptor_offset:payload_offset]
     exp_payload_len = get_u32(descriptor, 0x40)
-    container_size = PAYLOAD_OFFSET_0005 + exp_payload_len
+    container_size = payload_offset + exp_payload_len
     # NOR file allocation can extend beyond the container's declared end.
-    rest = data[PAYLOAD_OFFSET_0005:container_size]
-    exp_payload_crc = get_u32(descriptor, 0x44)
-    exp_desc_crc = get_u32(descriptor, 0x4C)
-    act_payload_crc = crc32_final(rest)
-    act_desc_crc = crc32_final(primary + descriptor[:0x4C])
-    seg_info = parse_segments(rest, get_u32(descriptor, 0x48), table_offset=PAYLOAD_OFFSET_0005)
-    info.update({
-        "payload_offset":     PAYLOAD_OFFSET_0005,
-        "payload_size":       len(rest),
-        "rest_size":          len(rest),
-        "container_size":     container_size,
-        "trailing_size":      max(0, len(data) - container_size),
-        "code":               descriptor[0x04:0x08].decode("ascii", "replace"),
-        "marker":             get_u32(descriptor, 0x00),
-        "conf_appl_compatibility_fingerprint": get_u32(descriptor, 0x08),
-        "fgbl_appl_compatibility_fingerprint": get_u32(descriptor, 0x0C),
-        "fg_security_fingerprint": get_u32(descriptor, 0x10),
-        "payload_len_ok":     len(data) == container_size,
+    rest = data[payload_offset:container_size]
+    info = {
+        "file_size": len(data),
+        "file_sha256": hashlib.sha256(data).digest(),
+        "magic": magic,
+        "magic_ok": magic == MAGIC,
+        "format": fmt,
+        "component": component,
+        "payload_offset": payload_offset,
+        "payload_size": len(rest),
+        "rest_size": len(rest),
+        "container_size": container_size,
+        "trailing_size": max(0, len(data) - container_size),
+        "code": descriptor[0x04:0x08].decode("ascii", "replace"),
+        "marker": get_u32(descriptor, 0x00),
+        "payload_len_ok": len(data) == container_size,
         "expected_payload_len": exp_payload_len,
-        "payload_crc":        act_payload_crc,
-        "expected_payload_crc": exp_payload_crc,
-        "payload_crc_ok":     act_payload_crc == exp_payload_crc,
-        "descriptor_crc":     act_desc_crc,
-        "expected_desc_crc":  exp_desc_crc,
-        "descriptor_crc_ok":  act_desc_crc == exp_desc_crc,
-    })
-    info.update(seg_info)
+    }
+    if fmt == FORMAT_0005:
+        count = get_u32(descriptor, 0x48)
+        exp_payload_crc = get_u32(descriptor, 0x44)
+        exp_desc_crc = get_u32(descriptor, 0x4C)
+        act_payload_crc = crc32_final(rest)
+        act_desc_crc = crc32_final(primary + descriptor[:0x4C])
+        info.update({
+            "conf_appl_compatibility_fingerprint": get_u32(descriptor, 0x08),
+            "fgbl_appl_compatibility_fingerprint": get_u32(descriptor, 0x0C),
+            "fg_security_fingerprint": get_u32(descriptor, 0x10),
+            "payload_crc": act_payload_crc,
+            "expected_payload_crc": exp_payload_crc,
+            "payload_crc_ok": act_payload_crc == exp_payload_crc,
+            "descriptor_crc": act_desc_crc,
+            "expected_desc_crc": exp_desc_crc,
+            "descriptor_crc_ok": act_desc_crc == exp_desc_crc,
+        })
+    else:
+        count = get_u32(descriptor, 0x44)
+        info.update({
+            "signature": data[PRIMARY_SIZE:descriptor_offset],
+            "signed_offset": descriptor_offset,
+            "metadata": descriptor[0x08:0x40],
+        })
+    info.update(parse_segments(rest, count, table_offset=payload_offset))
     return info
 
 

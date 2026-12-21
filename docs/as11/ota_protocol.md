@@ -356,8 +356,9 @@ outside the update target.
 controls the `0006` container signature requirement, the CONF and APPL
 signature requirement and whether each format permits `FGBL` and `FGCB`.
 
-[`as11_flash.py`](../tools/as11_flash.md) builds and parses only `0005`
-containers.
+[`as11_flash.py`](../tools/as11_flash.md) can inspect and extract
+`PacificFG` containers in both formats. Building, uploading and applying
+a local file require `0005`.
 
 ## Error codes
 

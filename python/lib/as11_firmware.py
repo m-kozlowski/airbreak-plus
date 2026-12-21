@@ -276,10 +276,14 @@ class Air11Integrity:
     require_apcx_signature: bool = False
 
     @property
+    def matches_any_key(self) -> bool:
+        return any(self.signatures.values())
+
+    @property
     def valid_signature(self) -> bool:
-        """Each required CONF or APPL signature can match any trusted key."""
+        """Check the signature against the selected bootloader's block policy."""
         if self.require_apcx_signature:
-            return any(self.signatures.values())
+            return self.matches_any_key
         return not self.signature_errors and len(self.signatures) == 1 and all(self.signatures.values())
 
     def signature_failed(self, name: str) -> bool:
@@ -361,6 +365,10 @@ class Air11Verifier:
             except ImageError as exc:
                 self.key_errors.append(str(exc))
 
+    def verify_signature(self, data, signature):
+        """Check a region or OTA signature against each loaded public key."""
+        return {skf: as11_signature_valid(data, signature, key) for skf, key in self.keys.items()}
+
     def check(self, name, block):
         if name == "FGBL" and not self.boot_id:
             raise ImageError("unsupported Air11 bootloader ID")
@@ -376,7 +384,7 @@ class Air11Verifier:
         signatures = {}
         if self.keys:
             data, signature = bytes(block[:end]), bytes(block[end:end + 512])
-            signatures = {skf: as11_signature_valid(data, signature, key) for skf, key in self.keys.items()}
+            signatures = self.verify_signature(data, signature)
         return Air11Integrity(self.boot_id, crc, present, signatures, tuple(self.key_errors), required)
 
 
@@ -516,7 +524,7 @@ class S11Firmware(object):
             if name == "FGBL":
                 if error := as11_integrity_error(name, result):
                     raise ValueError(f"invalid input firmware: {error}")
-            elif not self.has_fgbl and result.signature_present and not any(result.signatures.values()):
+            elif not self.has_fgbl and result.signature_present and not result.matches_any_key:
                 # Detect changes to signed APCX data even without a matching public key.
                 length = size - (2 if result.crc else 0)
                 self._unverified_blocks[name] = (length, hashlib.sha256(self.fw[off:off + length]).digest())
