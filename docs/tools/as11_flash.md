@@ -13,6 +13,7 @@ storage through the [fgbl-service extension](../guide/as11/features.md#fgbl-serv
 - [Options](#options)
   - [Container options](#container-options)
 - [Commands](#commands)
+  - [identify](#identify)
   - [flash](#flash)
   - [upload](#upload)
   - [build](#build)
@@ -48,6 +49,7 @@ as11_flash.py build INPUT_OPTIONS -o ABC [OPTIONS]
 as11_flash.py info ABC
 as11_flash.py extract ABC -o BIN [--block NAME | --segment INDEX] [--base BIN] [--overwrite]
 as11_flash.py targets
+as11_flash.py -d DEVICE identify
 as11_flash.py -d DEVICE flash INPUT_OPTIONS [OPTIONS]
 as11_flash.py -d DEVICE upload ABC [OPTIONS]
 as11_flash.py -d DEVICE apply ABC [OPTIONS]
@@ -130,6 +132,18 @@ the tool must verify it before transfer or apply.
 
 See [Firmware inputs](#firmware-inputs), [Container options](#container-options)
 and [Apply modes](#apply-modes) for shared options.
+
+### identify
+
+```text
+identify
+```
+
+Show `ApplicationIdentifier` and `BootloaderIdentifier` over RPC. When
+the application reports [`OpenFgblVersion`][openfgbl-version], `Bootloader`
+shows the OpenFGBL version and `Compatibility` shows `BootloaderIdentifier`.
+
+[openfgbl-version]: ../as11/patch_airbreak_info.md#openfgbl-version-and-policy
 
 ### flash
 

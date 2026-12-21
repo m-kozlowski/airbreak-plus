@@ -18,6 +18,7 @@ Offline subcommands (no device needed):
     extract    extract firmware blocks or individual segments from .abc
 
 Device-touching subcommands:
+    identify   show the application and bootloader reported over RPC
     upload     push and verify a pre-built .abc; apply only when requested
     flash      build .abc from firmware, upload, and apply by transport default
     apply      apply a previously uploaded and verified .abc by file or hash
@@ -707,7 +708,7 @@ def print_info(info: dict, path: str | None = None) -> None:
 BLOCK_ATTEMPTS = 3  # per-UpgradeDataBlock retry budget
 
 
-def _upgrade_result(method: str, response: dict) -> object:
+def _rpc_result(method: str, response: dict) -> object:
     if "error" in response:
         error = response["error"]
         if isinstance(error, dict):
@@ -730,7 +731,7 @@ def _send_block(t: Transport, params: dict) -> None:
                          timeout=BLOCK_RPC_TIMEOUT,
                          post_send_delay=0.0)
             block = f"UpgradeDataBlock @0x{params['fileOffset']:08x}"
-            result = _upgrade_result(block, resp)
+            result = _rpc_result(block, resp)
             if result is True:
                 return
             raise SystemExit(
@@ -1038,7 +1039,7 @@ def phase_initiate(t: Transport, total: int) -> int:
     resp = t.rpc("InitiateUpgrade",
                  {"upgradeFileSize": total},
                  timeout=BLOCK_RPC_TIMEOUT)
-    result = _upgrade_result("InitiateUpgrade", resp)
+    result = _rpc_result("InitiateUpgrade", resp)
     if not isinstance(result, dict):
         raise SystemExit(f"InitiateUpgrade: unexpected result {result!r}")
     raw_block = int(result.get("xferBlockSize", XFER_RAW_BYTES))
@@ -1101,7 +1102,7 @@ def phase_check(t: Transport, file_hash: str,
     resp = t.rpc("CheckUpgradeFile",
                  {"upgradeFileHash": file_hash},
                  timeout=verify_timeout)
-    result = _upgrade_result("CheckUpgradeFile", resp)
+    result = _rpc_result("CheckUpgradeFile", resp)
     print(f"  result: {result!r}")
     if result is not True:
         raise SystemExit(
@@ -1135,7 +1136,7 @@ def phase_apply(t: Transport, *,
     else:
         raise ValueError(f"phase_apply called with mode={mode!r}; caller bug")
 
-    result = _upgrade_result(method, t.rpc(method, params, timeout=timeout))
+    result = _rpc_result(method, t.rpc(method, params, timeout=timeout))
     if not isinstance(result, dict) or result.get("confirmResult") != "MatchingFileUpgradeTriggered":
         raise SystemExit(f"{method}: device did not confirm the upgrade (result={result!r})")
     print(f"  result: {result!r}")
@@ -1196,16 +1197,20 @@ def openfgbl_replacement(policy: OpenFgblPolicy | None) -> tuple[str, str] | Non
     )
 
 
-def read_rpc_bootloader(t: Transport, update: OtaUpdate) -> RunningBootloader:
+def rpc_bootloader_identity(t: Transport, identifier: str | None) -> RunningBootloader:
     """Keep APPL's original compatibility ID for OTA fingerprint presets."""
-    identifier = fetch_firmware_identifier(t, "BootloaderIdentifier")
     version = fetch_firmware_identifier(t, "OpenFgblVersion")
     build_id = f"OpenFGBL {version}"
     if openfgbl_version(build_id) is None:
         build_id = None
-    else:
-        log.info("device reports %s (BootloaderIdentifier %s)", build_id, identifier)
-    device = RunningBootloader("rpc", build_id=build_id, compatibility_id=identifier)
+    return RunningBootloader("rpc", build_id=build_id, compatibility_id=identifier)
+
+
+def read_rpc_bootloader(t: Transport, update: OtaUpdate) -> RunningBootloader:
+    identifier = fetch_firmware_identifier(t, "BootloaderIdentifier")
+    device = rpc_bootloader_identity(t, identifier)
+    if device.build_id:
+        log.info("device reports %s (BootloaderIdentifier %s)", device.build_id, identifier)
     boot = require_known_bootloader(device)
     target = update.payload.target
     replacing = "FGBL" in target.blocks
@@ -1484,6 +1489,27 @@ def build_with_fingerprints(args, checked: CheckedPayload, *, transport: Transpo
         fgbl_appl_compatibility_fingerprint=fgbl_appl,
         public_key_digest=fg_security_digest(security),
     )
+
+
+def cmd_identify(args) -> int:
+    t = build_transport_for_flash(args)
+    try:
+        names = ["ApplicationIdentifier", "BootloaderIdentifier"]
+        result = _rpc_result("Get", t.rpc("Get", names, timeout=10.0))
+        if not isinstance(result, dict):
+            raise SystemExit("Get: expected a firmware identifier object")
+        for name in names:
+            if not isinstance(result.get(name), str) or not result[name].strip():
+                raise SystemExit(f"Get: missing or invalid {name}")
+        device = rpc_bootloader_identity(t, result["BootloaderIdentifier"])
+    finally:
+        t.close()
+
+    print(f"Application:    {result['ApplicationIdentifier']}")
+    print(f"Bootloader:     {device.build_id or device.compatibility_id}")
+    if device.build_id:
+        print(f"Compatibility:  {device.compatibility_id}")
+    return 0
 
 
 def cmd_targets(_args) -> int:
@@ -2723,6 +2749,11 @@ def main(argv=None) -> int:
     p_e.add_argument('--base', help='complete firmware image supplying blocks outside the OTA target')
     p_e.add_argument('--overwrite', action='store_true', help='replace an existing output file')
     p_e.set_defaults(func=cmd_extract)
+
+    # identify
+    p_id = sub.add_parser("identify", help="show the application and bootloader reported over RPC")
+    _add_device_args(p_id, show_help=False)
+    p_id.set_defaults(func=cmd_identify)
 
     # upload
     p_u = sub.add_parser("upload",
