@@ -51,14 +51,25 @@ proc read_program {} {
 	return
 }
 
-proc check_target {} {
+proc check_target {{retry_halt 0}} {
 	variable xpsr
 	if {[bp] ne "" || [wp] ne ""} {
 		error "Remove all breakpoints and watchpoints before flashing. Use 'bp' and 'wp' to list them."
 	}
 	set xpsr [::as11_sram::xpsr_name]
-	if {[dict get [get_reg -force [list $xpsr]] $xpsr] & 0x1ff} {
-		error "CPU stopped in an exception. Retry in Thread mode."
+	set retries 3
+	for {set retry 1} {1} {incr retry} {
+		set ipsr [expr {[dict get [get_reg -force [list $xpsr]] $xpsr] & 0x1ff}]
+		if {$ipsr == 0} {break}
+		# Only retry PendSV, SysTick and external interrupts.
+		if {!$retry_halt || $ipsr < 14 || $retry > $retries} {
+			error "CPU stopped in an exception (IPSR=$ipsr). Retry in Thread mode."
+		}
+		echo "CPU stopped in an interrupt (IPSR=$ipsr). Retrying halt ($retry/$retries)..."
+		resume
+		sleep 1
+		halt
+		as11_freeze_iwdg_and_check_halt
 	}
 	if {!([mrw 0xe000ef94] & 1)} {error "DTCM is disabled"}
 	if {([mrw 0x58004810] & 0xfff) != 0xfff || [mrw 0x5800480c] != 0} {
