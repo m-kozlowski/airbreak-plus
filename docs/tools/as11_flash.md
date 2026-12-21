@@ -57,9 +57,13 @@ as11_flash.py -d DEVICE service [--key-file PATH] COMMAND [ARGUMENTS] [OPTIONS]
 
 ## Description
 
-Build, inspect, extract, upload and apply Air11 OTA containers.
+Build, inspect, extract, upload and apply Air11 OTA containers in formats
+`0005` and `0006`. The [installed bootloader][formats] determines which
+formats and targets the device accepts.
 [fgbl-service](#fgbl-service) provides direct access to internal flash,
 SPI NOR, SRAM and RTC backup registers.
+
+[formats]: ../as11/ota_protocol.md#format-selection
 
 ## Arguments
 
@@ -90,9 +94,9 @@ Device options are accepted before or after the command.
 | Option | Commands | Meaning / default |
 |--------|----------|-------------------|
 | `-o`, `--output ABC` | `build` | Required output container path |
-| `--format {0005,0006}` | `build` | OTA container format. Default `0005` |
-| `--signing-key PEM` | `build` | RSA-4096 private key in PEM format. Required for `0006` or `--sign-blocks` |
-| `--sign-blocks` | `build` | Sign each included CONF and APPL block and update its CRC16 |
+| `--format {0005,0006}` | `build`, `flash` | OTA container format. Default `0005` |
+| `--signing-key PEM` | `build`, `flash` | RSA-4096 private key in PEM format. Required for `0006` or `--sign-blocks` |
+| `--sign-blocks` | `build`, `flash` | Sign each included CONF and APPL block and update its CRC16 |
 | `--save-abc PATH` | `flash` | Save the built container |
 | `--fingerprint-preset NAME` | `build`, `flash` | Compatibility preset from `build --help`. Default `auto` detects the installed release during live `flash` |
 | `--conf-appl-fingerprint U32` | `build`, `flash` | Override CONF/APPL compatibility fingerprint |
@@ -100,7 +104,7 @@ Device options are accepted before or after the command.
 | `--fg-security-fingerprint U32` | `build`, `flash` | FGBL public key fingerprint (`_SKF`). Default from the device for `flash`, `0` offline |
 | `--fix-crc` | `build`, `flash` | Recompute block CRC16 values |
 | `--force` | `build`, `flash`, `upload`, `apply ABC` | Allow the local validation failures listed below |
-| `--dry-run` | `flash`, `upload` | Validate inputs offline. Saving a container with `--save-abc` requires the same fingerprints as `build` |
+| `--dry-run` | `flash`, `upload` | Validate inputs offline. Saving a `0005` container with `--save-abc` requires the same fingerprints as `build` |
 | `--verify-timeout SECONDS` | `flash`, `upload` | Verification and apply timeout (default `120`) |
 
 Fingerprint options apply only to `0005`. For offline `0005` builds other
@@ -112,11 +116,12 @@ Explicit values override the preset. For FGBL 2.1.0, also supply
 | Commands | Errors treated as warnings with `--force` |
 |----------|-------------------------|
 | `build`, `flash`, `upload`, `apply ABC` | Block CRC16 mismatch |
-| `flash`, `upload`, `apply ABC` | Conflicts with the installed bootloader's OTA policy, including CONF/APPL signature requirements |
-| `upload`, `apply ABC` | Selected container errors, including descriptor and payload CRC32 mismatches |
+| `flash`, `upload`, `apply ABC` | Bootloader replacement policy conflicts and CONF/APPL signature failures on application updates |
+| `upload`, `apply ABC` | Descriptor marker, rest length, CRC32 or local container signature check failures |
 
 `--force` applies to [local validation](resmed_image.md#validation) for
-one command. The device enforces its own policy.
+one command. If the installed bootloader requires a `0006` signature,
+the tool must verify it before transfer or apply.
 
 > **Stock FGBL 2.1.0 checks block signatures after programming.** A block with
 > an invalid signature can leave the device unable to boot.
@@ -133,6 +138,7 @@ flash INPUT_OPTIONS [OPTIONS]
 ```
 
 Build, upload, verify and [apply](#apply-modes) an OTA container.
+Use the same [signing options](#build) as for an offline build.
 
 ```sh
 as11_flash.py -d ble:as11 flash -f patched.bin
@@ -145,8 +151,8 @@ as11_flash.py -d can:can0 flash -f patched.bin --block full --include-bootloader
 upload ABC [OPTIONS]
 ```
 
-Upload and verify `ABC`. Select an [apply mode](#apply-modes) to install
-the update after verification.
+Upload and verify `ABC`. The tool reads the format from the file.
+Select an [apply mode](#apply-modes) to install the update after verification.
 
 ```sh
 as11_flash.py -d ble:as11 upload patched.abc --apply
@@ -159,8 +165,7 @@ build INPUT_OPTIONS -o ABC [OPTIONS]
 ```
 
 Build a container offline from [firmware inputs](#firmware-inputs).
-The default format is `0005`. Uploading and applying a local file
-require `0005`.
+The default format is `0005`.
 
 ```sh
 as11_flash.py build --full patched.bin --block fgcb -o full.abc
@@ -181,9 +186,11 @@ keep their signatures from the input image. In either format,
 `--signing-key`. Signing requires an existing type 1 signature or
 an empty signature area.
 
-To verify a saved file with `info` or `extract`, save the public key as
-`keys/fgbl/<skf>.pem`. Use the eight lowercase hex digits of the SKF
-printed by `build`.
+To verify a saved file with `info`, `extract`, `upload` or `apply ABC`,
+save the public key as `keys/fgbl/<skf>.pem`. Use the eight lowercase
+hex digits of the SKF printed by `build`. OpenFGBL reports only its
+first key's SKF over RPC. If a required signature matches another local
+key, the tool warns that it cannot confirm whether the device trusts it.
 
 [openfgbl-keys]: https://github.com/m-kozlowski/openFGBL/blob/v0.12.0/README.md#public-keys
 
@@ -244,7 +251,9 @@ apply ABC [OPTIONS]
 apply --hash HEX64 [OPTIONS]
 ```
 
-Apply a verified upload. Supply the original `ABC` file or its SHA-256 hash.
+Apply a verified upload. Supply the original `ABC` file for the same
+checks as `upload`. With only the SHA-256 hash, the tool cannot check
+the container or its compatibility with the installed bootloader.
 
 | Option | Meaning |
 |--------|---------|

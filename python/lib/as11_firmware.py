@@ -50,6 +50,7 @@ class Air11Bootloader:
     crc_blocks: tuple[str, ...]
     signed_blocks: tuple[str, ...]
     accepts_fgbl_ota0005: bool
+    accepts_ota0006: bool
     supports_secure_area_handoff: bool
     public_key_offset: int | None = None
 
@@ -69,18 +70,18 @@ AS11_BOOTLOADERS = {
     "1.1.0.736edbdfd": Air11Bootloader(
         bid_offset=0x4000, layout=AS11_LAYOUT,
         crc_blocks=AS11_BLOCK_NAMES, signed_blocks=(),
-        accepts_fgbl_ota0005=True, supports_secure_area_handoff=False),
+        accepts_fgbl_ota0005=True, accepts_ota0006=False, supports_secure_area_handoff=False),
     "2.1.0.8046cc2bd": Air11Bootloader(
         bid_offset=0x6B04, layout=AS11_LAYOUT,
         crc_blocks=AS11_APCX_BLOCKS, signed_blocks=AS11_BLOCK_NAMES,
-        accepts_fgbl_ota0005=False, supports_secure_area_handoff=True,
+        accepts_fgbl_ota0005=False, accepts_ota0006=True, supports_secure_area_handoff=True,
         public_key_offset=0x5914),
 }
 
 OPENFGBL = Air11Bootloader(
     bid_offset=0x4024, layout=AS11_LAYOUT,
     crc_blocks=AS11_BLOCK_NAMES, signed_blocks=(),
-    accepts_fgbl_ota0005=True, supports_secure_area_handoff=False)
+    accepts_fgbl_ota0005=True, accepts_ota0006=True, supports_secure_area_handoff=False)
 
 
 def openfgbl_version(identifier):

@@ -107,8 +107,8 @@ log = logging.getLogger("as11.flash")
 
 _FORCE_CRC_HELP = "allow a block CRC16 mismatch"
 _FORCE_OTA_HELP = (
-    _FORCE_CRC_HELP + ". Treat checks against the installed bootloader's OTA policy as warnings. "
-    "The device still enforces its policy. "
+    _FORCE_CRC_HELP + ". Warn on bootloader replacement policy conflicts and CONF/APPL signature errors. "
+    "Required OTA!0006 container signatures are still checked. "
     "Stock FGBL 2.1 checks signatures after programming and may fail to boot."
 )
 _FORCE_CONTAINER_HELP = _FORCE_OTA_HELP + " Also treat selected container errors, including CRC32 mismatches, as warnings."
@@ -177,6 +177,28 @@ class CheckedPayload:
                 checks[name] = verifier.check(name, self.data[off:off + size])
         return checks
 
+    def apcx(self) -> CheckedPayload:
+        """Check the application regions independently of a replacement bootloader."""
+        if self.target.code != "FGCB":
+            return self
+        target = replace(TARGETS["APCX"], layout=self.target.layout)
+        data = self.data[target.full_image_offset:]
+        checks = {name: self.checks[name] for name in target.blocks}
+        if any(result.signature_present and not result.signatures for result in checks.values()):
+            return check_payload(data, target)
+        return CheckedPayload(target, data, checks)
+
+
+@dataclass(frozen=True)
+class OtaUpdate:
+    """Only a 0005 build can be waiting for device compatibility fingerprints."""
+    payload: CheckedPayload
+    abc: bytes | None = None
+    info: dict | None = None
+
+    @property
+    def format(self) -> bytes:
+        return self.info["format"] if self.info is not None else FORMAT_0005
 
 
 def check_payload(payload: bytes, target: TargetRegion, *, fix_crc: bool = False,
@@ -1173,7 +1195,7 @@ def openfgbl_replacement(policy: OpenFgblPolicy | None) -> tuple[str, str] | Non
     )
 
 
-def read_rpc_bootloader(t: Transport, target: TargetRegion) -> RunningBootloader:
+def read_rpc_bootloader(t: Transport, update: OtaUpdate) -> RunningBootloader:
     """Keep APPL's original compatibility ID for OTA fingerprint presets."""
     identifier = fetch_firmware_identifier(t, "BootloaderIdentifier")
     version = fetch_firmware_identifier(t, "OpenFgblVersion")
@@ -1184,6 +1206,9 @@ def read_rpc_bootloader(t: Transport, target: TargetRegion) -> RunningBootloader
         log.info("device reports %s (BootloaderIdentifier %s)", build_id, identifier)
     device = RunningBootloader("rpc", build_id=build_id, compatibility_id=identifier)
     boot = require_known_bootloader(device)
+    target = update.payload.target
+    if update.format == FORMAT_0006 and boot.accepts_ota0006:
+        device = read_rpc_boot_info(t, device)
     if boot is OPENFGBL:
         raw = fetch_firmware_value(t, "OpenFgblPolicy")
         if raw is None:
@@ -1200,9 +1225,9 @@ def read_rpc_bootloader(t: Transport, target: TargetRegion) -> RunningBootloader
             fgbl_replacement=openfgbl_replacement(policy),
             ota0006_signature_policy="required" if ota_signature else "not_required",
         )
-        if device.apcx_signatures_required and target.code != "FGBL":
+        if update.format == FORMAT_0005 and device.apcx_signatures_required and target.code != "FGBL":
             return read_rpc_boot_info(t, device)
-    elif "FGBL" not in target.blocks and any(name in boot.signed_blocks for name in target.blocks):
+    elif update.format == FORMAT_0005 and "FGBL" not in target.blocks and boot.signed_blocks:
         return read_rpc_boot_info(t, device)
     return device
 
@@ -1278,8 +1303,8 @@ def verify_device_payload(device: RunningBootloader, checked: CheckedPayload, *,
                       allow_crc_mismatch=allow_crc_mismatch, signatures=signatures)
 
 
-def verify_openfgbl_ota(device: RunningBootloader, checked: CheckedPayload, *, force: bool) -> None:
-    """Check the installed OpenFGBL's OTA!0005 policy."""
+def verify_openfgbl_ota(device: RunningBootloader, checked: CheckedPayload, *, fmt: bytes, force: bool) -> None:
+    """Check replacement permissions and signatures required before programming."""
     bid = device.bid
     if device.policy_error is not None:
         if not force:
@@ -1290,21 +1315,18 @@ def verify_openfgbl_ota(device: RunningBootloader, checked: CheckedPayload, *, f
         log.warning("OpenFgblPolicy unavailable. Cannot check the installed %s OTA policy.", bid)
         return
     target = checked.target
-    if "FGBL" in target.blocks and device.fgbl_replacement[0] == "disallowed":
-        message = f"{bid} rejects {target.code} in OTA!0005 (DISALLOW_OTA0005_FGBL)"
+    index = 1 if fmt == FORMAT_0006 else 0
+    if "FGBL" in target.blocks and device.fgbl_replacement[index] == "disallowed":
+        version = fmt.decode("ascii")
+        message = f"{bid} rejects {target.code} in OTA!{version} (DISALLOW_OTA{version}_FGBL)"
         if not force:
             raise SystemExit(message)
         log.warning("--force: %s", message)
     if not device.apcx_signatures_required or target.code == "FGBL":
         return
 
-    # Partial images were checked with all local keys. For FGCB those
-    # results describe the incoming loader, so check APCX independently.
-    checks = checked.checks
-    if target.code == "FGCB":
-        start = target.layout["CONF"][0]
-        checks = check_payload(checked.data[start:], TARGETS["APCX"]).checks
-    checks = {name: replace(result, boot_id=bid, require_apcx_signature=True) for name, result in checks.items()}
+    checks = {name: replace(result, boot_id=bid, require_apcx_signature=True, local_keys_only=True)
+              for name, result in checked.apcx().checks.items()}
     require_integrity(checks, label=target.code, allow_crc_mismatch=force,
                       signatures=SignaturePolicy.WARN if force else SignaturePolicy.ENFORCE)
 
@@ -1313,23 +1335,52 @@ def verify_openfgbl_ota(device: RunningBootloader, checked: CheckedPayload, *, f
             log.warning("%s signature matches a local key. RPC cannot confirm whether %s trusts it.", name, bid)
 
 
-def verify_device_update(device: RunningBootloader, checked: CheckedPayload, *, force: bool = False) -> None:
+def verify_ota0006(device: RunningBootloader, target: TargetRegion, result: Air11Integrity) -> None:
+    """The running bootloader authenticates the file, including its own replacement."""
+    if not device.profile.accepts_ota0006:
+        raise SystemExit(f"FGBL {device.bid} does not accept OTA!0006")
+    if "FGBL" in target.blocks and device.fgbl_secure:
+        raise SystemExit(f"{target.code}: the device reported a protected FGBL at boot")
+    if device.profile is OPENFGBL:
+        if device.ota0006_signature_policy == "not_required":
+            return
+        if not result.matches_any_key:
+            raise SystemExit(f"OTA!0006 for {device.bid}: {result}. RPC exposes only the first key's SKF.")
+        if not result.signatures.get(device.primary_skf):
+            log.warning("Container signature matches a local key. RPC cannot confirm whether %s trusts it.", device.bid)
+        return
+    skf = device.primary_skf
+    if skf is None:
+        raise SystemExit(f"OTA!0006 signature unverified. FGBL {device.bid} did not report its SKF.")
+    if skf not in result.signatures:
+        raise SystemExit(f"OTA!0006 signature unverified for FGBL {device.bid}. "
+                         f"Required public key unavailable (SKF 0x{skf:08x}).")
+    if not result.signatures[skf]:
+        raise SystemExit(f"Invalid OTA!0006 signature for FGBL {device.bid} (SKF 0x{skf:08x}).")
+
+
+def verify_device_update(device: RunningBootloader, update: OtaUpdate, *, force: bool = False) -> None:
     bid = device.bid
     boot = device.profile
+    checked = update.payload
     target = checked.target
     signatures = SignaturePolicy.ENFORCE
-    if "FGBL" in target.blocks:
-        if not boot.accepts_fgbl_ota0005:
-            # Stock APPL can report the same BID and SKF for OpenFGBL and stock.
-            if not force:
-                raise SystemExit(f"FGBL {bid} does not accept {target.code} in OTA!0005")
-            log.warning("--force: OpenFGBL unconfirmed. Stock FGBL %s does not accept %s in OTA!0005.",
-                        bid, target.code)
-    elif force and any(name in boot.signed_blocks for name in target.blocks):
+    if update.format == FORMAT_0006:
+        verify_ota0006(device, target, update.info["container_check"])
+    elif "FGBL" in target.blocks and not boot.accepts_fgbl_ota0005:
+        # Stock APPL can report the same BID and SKF for OpenFGBL and stock.
+        if not force:
+            raise SystemExit(f"FGBL {bid} does not accept {target.code} in OTA!0005")
+        log.warning("--force: OpenFGBL unconfirmed. Stock FGBL %s does not accept %s in OTA!0005.",
+                    bid, target.code)
+    if force and "FGBL" not in target.blocks and any(name in boot.signed_blocks for name in target.blocks):
         signatures = SignaturePolicy.WARN
     verify_device_payload(device, checked, allow_crc_mismatch=force, signatures=signatures)
     if boot is OPENFGBL:
-        verify_openfgbl_ota(device, checked, force=force)
+        verify_openfgbl_ota(device, checked, fmt=update.format, force=force)
+    elif update.format == FORMAT_0006 and target.code == "FGCB":
+        # Stock 2.1 verifies the installed application with the updater's own key.
+        require_integrity(checked.apcx().checks_for_device(device), label=target.code, allow_crc_mismatch=force)
 
 
 def verify_service_update(device: RunningBootloader, checked: CheckedPayload, *, force: bool) -> None:
@@ -1358,7 +1409,8 @@ def prepare_payload(args, target: TargetRegion, *, signatures: SignaturePolicy =
     return checked
 
 
-def prepare_ota(args, target: TargetRegion) -> tuple[bytes, dict]:
+def prepare_ota(args, target: TargetRegion) -> OtaUpdate:
+    """Prepare signed bytes offline. Only 0005 can need fingerprints from a device."""
     if args.format == "0006":
         if args.signing_key is None:
             raise SystemExit("--format 0006 requires --signing-key")
@@ -1374,12 +1426,12 @@ def prepare_ota(args, target: TargetRegion) -> tuple[bytes, dict]:
         if target.code == "FGBL":
             raise SystemExit("--sign-blocks requires a target containing CONF or APPL")
 
-    output = args.output
-    if any(paths_alias(output, path) for _, path, _ in firmware_sources(args)):
+    output = args.output if args.cmd == "build" else args.save_abc
+    if output and any(paths_alias(output, path) for _, path, _ in firmware_sources(args)):
         raise SystemExit("output must differ from the input firmware")
     signing_key = None
     if args.signing_key is not None:
-        if paths_alias(output, args.signing_key):
+        if output and paths_alias(output, args.signing_key):
             raise SystemExit("output must differ from the signing key")
         prompt = getpass.getpass if sys.stdin and sys.stdin.isatty() else None
         signing_key = load_as11_signing_key(args.signing_key, password_prompt=prompt)
@@ -1387,13 +1439,17 @@ def prepare_ota(args, target: TargetRegion) -> tuple[bytes, dict]:
     if args.format == "0006":
         abc = build_0006(checked.target, checked.data, signing_key=signing_key)
     else:
+        if args.cmd == "flash" and not args.dry_run:
+            return OtaUpdate(checked)
         abc = build_with_fingerprints(args, checked)
+        if abc is None:
+            return OtaUpdate(checked)
     info = parse_container(abc)
     if info["format"] == FORMAT_0006:
         info["container_check"] = check_container_signature(abc, info, public_key=signing_key.public_key())
         if not info["container_check"].matches_any_key:
             raise SystemExit("Invalid OTA!0006 container signature for the supplied signing key.")
-    return abc, info
+    return OtaUpdate(checked, abc, info)
 
 
 def build_with_fingerprints(args, checked: CheckedPayload, *, transport: Transport | None = None,
@@ -1980,16 +2036,16 @@ def _service_write(client, target: int, target_name: str,
 
 def cmd_build(args) -> int:
     target = resolve_target_from_args(args)
-    abc, info = prepare_ota(args, target)
+    update = prepare_ota(args, target)
     if _explicit_device_spec(args) and args.fg_security_fingerprint is None:
         message = "build runs offline and ignores the device selector."
         if args.format == "0005":
             message += " Defaulting to --fg-security-fingerprint 0."
         log.warning(message)
     out = Path(args.output)
-    out.write_bytes(abc)
-    print(f"Wrote {out} ({len(abc)} bytes, format {args.format}, target {target.code})")
-    print_info(info)
+    out.write_bytes(update.abc)
+    print(f"Wrote {out} ({len(update.abc)} bytes, format {args.format}, target {target.code})")
+    print_info(update.info)
     return 0
 
 
@@ -2129,7 +2185,7 @@ def parse_sha256_arg(value: str, option: str) -> tuple[str, bytes]:
     return clean.upper(), raw
 
 
-def apply_input(args) -> tuple[str, bytes, CheckedPayload | None]:
+def apply_input(args) -> tuple[bytes, OtaUpdate | None]:
     has_abc_file = bool(getattr(args, "file", None))
     has_hash = bool(getattr(args, "hash", None))
     if has_abc_file == has_hash:
@@ -2137,12 +2193,10 @@ def apply_input(args) -> tuple[str, bytes, CheckedPayload | None]:
     if has_hash:
         if args.force:
             raise SystemExit("apply --force requires an .abc file")
-        return (*parse_sha256_arg(args.hash, "--hash"), None)
+        return parse_sha256_arg(args.hash, "--hash")[1], None
 
-    data, info = read_container(args.file)
-    checked = validate_container(data, info, args.file, force=args.force)
-    digest = info["file_sha256"]
-    return digest.hex().upper(), digest, checked
+    update = validate_container(args.file, force=args.force)
+    return update.info["file_sha256"], update
 
 
 def _apply_kwargs_from_args(args, *, apply_mode: ApplyMode) -> dict:
@@ -2171,17 +2225,18 @@ def _apply_kwargs_from_args(args, *, apply_mode: ApplyMode) -> dict:
 
 
 def cmd_apply(args) -> int:
-    file_hash, file_hash_bytes, checked = apply_input(args)
-    if checked is not None:
+    file_hash_bytes, update = apply_input(args)
+    file_hash = file_hash_bytes.hex().upper()
+    if update is not None:
         print(f"SHA256:        {file_hash}")
     apply_mode = resolved_apply_mode_for_command(args)
     kwargs = _apply_kwargs_from_args(args, apply_mode=apply_mode)
 
     t = build_transport_for_flash(args)
     with t:
-        if checked is not None:
-            device = read_rpc_bootloader(t, checked.target)
-            verify_device_update(device, checked, force=args.force)
+        if update is not None:
+            device = read_rpc_bootloader(t, update)
+            verify_device_update(device, update, force=args.force)
         phase_apply(t,
                     file_hash=file_hash,
                     file_hash_bytes=file_hash_bytes,
@@ -2189,10 +2244,9 @@ def cmd_apply(args) -> int:
     return 0
 
 
-def validate_container(data: bytes, info: dict, path: str, *, force: bool) -> CheckedPayload:
+def validate_container(path: str, *, force: bool) -> OtaUpdate:
     """Check a local OTA file before opening a transport."""
-    if info["format"] != FORMAT_0005:
-        raise SystemExit(f"{path}: upload and apply support only OTA!0005 containers")
+    data, info = read_container(path)
     if not info["magic_ok"]:
         raise SystemExit(f"{path}: bad magic {info['magic']!r}, expected {MAGIC!r}")
     try:
@@ -2206,34 +2260,42 @@ def validate_container(data: bytes, info: dict, path: str, *, force: bool) -> Ch
         log.warning("ignoring: %s (--force)", message)
 
     if info["marker"] != 1:
-        warn_or_fail(f"0005 descriptor marker={info['marker']} (verifier requires 1)")
+        warn_or_fail(f"{info['format'].decode('ascii')} descriptor marker={info['marker']} (verifier requires 1)")
     if not info["payload_len_ok"]:
         warn_or_fail("descriptor rest length field doesn't match actual payload size")
-    if not info["payload_crc_ok"]:
-        warn_or_fail("descriptor rest CRC mismatch")
-    if not info["descriptor_crc_ok"]:
-        warn_or_fail("descriptor CRC mismatch")
+    if info["format"] == FORMAT_0006:
+        result = check_container_signature(data, info)
+        info["container_check"] = result
+        if not result.matches_any_key:
+            warn_or_fail(f"OTA!0006 container: {result}")
+    else:
+        if not info["payload_crc_ok"]:
+            warn_or_fail("descriptor rest CRC mismatch")
+        if not info["descriptor_crc_ok"]:
+            warn_or_fail("descriptor CRC mismatch")
     require_integrity(checked.checks, label=path, allow_crc_mismatch=force)
     for name, result in checked.checks.items():
         if result.crc and not result.crc[2]:
             log.warning("--force: %s CRC16 mismatch (%s)", name, result)
         elif result.signature_errors:
             log.warning("%s: %s", name, result)
-    return checked
+    return OtaUpdate(checked, data, info)
 
 
-def report_dry_run(checked: CheckedPayload) -> None:
+def report_dry_run(update: OtaUpdate) -> None:
     print("dry-run: device not contacted")
-    if "FGBL" in checked.checks:
+    if update.format == FORMAT_0006:
+        print("Device checks pending: OTA!0006 support, target permissions and trusted signing keys.")
+    elif "FGBL" in update.payload.checks:
         print("Device checks pending: installed bootloader ID, flash layout and support for bootloader updates in OTA!0005.")
-        if checked.target.code == "FGBL":
-            print("The installed CONF and APPL are unavailable for verification.")
     else:
         print("Device checks pending: installed bootloader ID, flash layout and required signing key (SKF).")
+    if update.payload.target.code == "FGBL":
+        print("The installed CONF and APPL are unavailable for verification.")
 
 
 def report_flash_container(args, target: TargetRegion, abc: bytes) -> None:
-    print(f"Built {FORMAT_0005.decode('ascii')} container for {target.code}  "
+    print(f"Built {args.format} container for {target.code}  "
           f"({target.flash_start:#010x}..{target.flash_end:#010x}, "
           f"{len(abc)} bytes)")
     if args.save_abc:
@@ -2241,14 +2303,17 @@ def report_flash_container(args, target: TargetRegion, abc: bytes) -> None:
         print(f"Saved built container to {args.save_abc}")
 
 
-def run_upload(args, checked: CheckedPayload, *, apply_mode: ApplyMode, abc: bytes | None = None) -> int:
+def run_upload(args, update: OtaUpdate, *, apply_mode: ApplyMode) -> int:
     upload_kwargs = _upload_kwargs_from_args(args, apply_mode=apply_mode)
     t = build_transport_for_flash(args)
     try:
-        device = read_rpc_bootloader(t, checked.target)
-        verify_device_update(device, checked, force=args.force)
+        checked = update.payload
+        device = read_rpc_bootloader(t, update)
+        verify_device_update(device, update, force=args.force)
+        abc = update.abc
         if abc is None:
             abc = build_with_fingerprints(args, checked, transport=t, device=device)
+        if args.cmd == "flash":
             report_flash_container(args, checked.target, abc)
         return transfer_container(t, abc, **upload_kwargs)
     finally:
@@ -2257,35 +2322,33 @@ def run_upload(args, checked: CheckedPayload, *, apply_mode: ApplyMode, abc: byt
 
 def cmd_upload(args) -> int:
     apply_mode = resolve_apply_mode(args)
-    abc, info = read_container(args.file)
-    checked = validate_container(abc, info, args.file, force=args.force)
+    update = validate_container(args.file, force=args.force)
     if args.dry_run:
-        print_info({**info, "checks": checked.checks}, path=args.file)
-        report_dry_run(checked)
+        print_info({**update.info, "checks": update.payload.checks}, path=args.file)
+        report_dry_run(update)
         return 0
 
-    return run_upload(args, checked, apply_mode=apply_mode, abc=abc)
+    return run_upload(args, update, apply_mode=apply_mode)
 
 
 def cmd_flash(args) -> int:
     target = resolve_target_from_args(args)
     check_danger_ack(args, target)
-    checked = prepare_payload(args, target)
+    update = prepare_ota(args, target)
     apply_mode = resolved_apply_mode_for_command(args)
     if not args.dry_run:
-        return run_upload(args, checked, apply_mode=apply_mode)
+        return run_upload(args, update, apply_mode=apply_mode)
 
-    abc = build_with_fingerprints(args, checked)
-    if abc is None:
+    if update.abc is None:
         print(f"Checked {target.code} input. Building the container needs device compatibility "
               "fingerprints or an explicit --fingerprint-preset.")
     else:
-        if args.fg_security_fingerprint is None:
+        if update.format == FORMAT_0005 and args.fg_security_fingerprint is None:
             print("Using 0 for the FG security fingerprint offline. Flashing reads it from the device.")
-        report_flash_container(args, checked.target, abc)
-        print_info(parse_container(abc))
-    report_dry_run(checked)
-    if abc is None and args.save_abc:
+        report_flash_container(args, update.payload.target, update.abc)
+        print_info(update.info)
+    report_dry_run(update)
+    if update.abc is None and args.save_abc:
         raise SystemExit("cannot save an .abc without compatibility fingerprints")
     return 0
 
@@ -2304,6 +2367,12 @@ def _add_input_args(p: argparse.ArgumentParser) -> None:
 
 def _add_build_args(p: argparse.ArgumentParser) -> None:
     """Descriptor and image-validation options."""
+    p.add_argument("--format", choices=("0005", "0006"), default="0005",
+                   help="OTA container format (default: 0005)")
+    p.add_argument("--signing-key", type=Path, metavar="PEM",
+                   help="RSA-4096 private key for --format 0006 or --sign-blocks")
+    p.add_argument("--sign-blocks", action="store_true",
+                   help="sign each included CONF and APPL block with --signing-key and update its CRC16")
     # 0005 descriptor knobs
     p.add_argument("--fingerprint-preset",
                    choices=(["auto"] +
@@ -2586,12 +2655,6 @@ def main(argv=None) -> int:
     p_b = sub.add_parser("build", help="build an .abc container locally")
     _add_debug_arg(p_b)
     _add_input_args(p_b)
-    p_b.add_argument("--format", choices=("0005", "0006"), default="0005",
-                     help="OTA container format (default: 0005)")
-    p_b.add_argument("--signing-key", type=Path, metavar="PEM",
-                     help="RSA-4096 private key for --format 0006 or --sign-blocks")
-    p_b.add_argument("--sign-blocks", action="store_true",
-                     help="sign each included CONF and APPL block with --signing-key and update its CRC16")
     p_b.add_argument("--block", metavar="NAME",
                      help="select CONF, APPL, APCX, FGBL, or FGCB from the "
                           "supplied firmware regions")
