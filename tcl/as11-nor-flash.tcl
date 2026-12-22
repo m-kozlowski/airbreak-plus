@@ -198,14 +198,14 @@ proc dump {outfile} {
     # AXI SRAM now contains the reader and NOR data. Never resume the saved
     # firmware context; restart the device from reset on every exit path.
     echo "Resetting target after NOR dump..."
-    if {[catch {reset run}]} {
-        echo "WARNING: Could not confirm target reset. Power-cycle the device if necessary."
-    }
+    set reset_failed [catch {::as11_reset_run} reset_failure]
 
     if {$failed} {
         if {[string trim $failure] eq ""} {set failure "$operation failed"}
+        if {$reset_failed} {append failure "\n$reset_failure"}
         error $failure
     }
+    if {$reset_failed} {error $reset_failure}
 }
 
 }

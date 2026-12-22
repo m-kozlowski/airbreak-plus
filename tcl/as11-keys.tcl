@@ -135,15 +135,12 @@ namespace eval as11_keys {
             set hex
         } result opts]
 
-        # Secure boot removes SWD access during reset. Batch mode exits next;
-        # interactive sessions need polling restored for subsequent commands.
-        set interactive [expr {![info exists ::run_ocd_batch]}]
-        catch {poll off}
-        catch {reset run}
-        if {$interactive} {catch {poll on}}
+        set reset_failed [catch {::as11_reset_run} reset_failure]
         if {$status != 0} {
+            if {$reset_failed} {append result "\n$reset_failure"}
             error $result
         }
+        if {$reset_failed} {error $reset_failure}
         return ""
     }
 
