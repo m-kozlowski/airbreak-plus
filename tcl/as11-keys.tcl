@@ -1,7 +1,7 @@
 # AirSense/AirCurve 11 SecurityData key reader for OpenOCD.
 #
 # Uses mrw and mmw from the STM32H7 target configuration.
-#   - reset-halt before touching SPI NOR
+#   - halt the running application before touching SPI NOR
 #   - configure only SPI5 pins/peripheral known from firmware:
 #       SCK=PH6 MISO=PH7 MOSI=PF9 CS=PH5
 #   - read a 32-byte slot from the second half of SecurityData
@@ -10,12 +10,6 @@
 #
 
 namespace eval as11_keys {
-    variable GPIOF 0x58021400
-    variable GPIOH 0x58021C00
-    variable RCC_AHB4ENR  0x580244E0
-    variable RCC_APB2ENR  0x580244F0
-    variable RCC_APB2RSTR 0x58024498
-    variable SPI5 0x40015000
     # Slot 0 is the OTA key. APPL exposes slots 4..7 together to Steehl;
     # the roles of slots 1..3 are not identified.
     variable OTA_PAGE 0x100
@@ -23,28 +17,10 @@ namespace eval as11_keys {
     variable KEY_SLOTS 8
     variable OTA_INDEX 0
 
-    proc _halted {} {
-        set t [target current]
-        if {[$t curstate] ne "halted"} {
-            error "target is not halted"
-        }
-    }
-
-    proc _cs_high {} {
-        variable GPIOH
-        mww [expr {$GPIOH + 0x18}] 0x00000020
-    }
-
-    proc _cs_low {} {
-        variable GPIOH
-        mww [expr {$GPIOH + 0x18}] 0x00200000
-    }
-
     proc _wait {mask name} {
-        variable SPI5
         set sr 0
         for {set i 0} {$i < 3000} {incr i} {
-            set sr [::mrw [expr {$SPI5 + 0x14}]]
+            set sr [::mrw [::as11_nor_spi5::register 0x14]]
             if {($sr & $mask) != 0} {
                 return
             }
@@ -52,70 +28,19 @@ namespace eval as11_keys {
         error [format "SPI5 timeout waiting for %s; SR=0x%08X" $name $sr]
     }
 
-    proc _setup_spi5 {} {
-        variable GPIOF
-        variable GPIOH
-        variable RCC_AHB4ENR
-        variable RCC_APB2ENR
-        variable RCC_APB2RSTR
-        variable SPI5
-
-        _halted
-
-        # GPIOFEN | GPIOHEN, then SPI5EN.
-        ::mmw $RCC_AHB4ENR 0x000000A0 0
-        ::mmw $RCC_APB2ENR 0x00100000 0
-        ::mrw $RCC_AHB4ENR
-        ::mrw $RCC_APB2ENR
-
-        # PF9 = SPI5_MOSI AF5, pull-down.
-        ::mmw [expr {$GPIOF + 0x00}] 0x00080000 0x000C0000
-        ::mmw [expr {$GPIOF + 0x04}] 0 0x00000200
-        ::mmw [expr {$GPIOF + 0x08}] 0x00040000 0x000C0000
-        ::mmw [expr {$GPIOF + 0x0C}] 0x00080000 0x000C0000
-        ::mmw [expr {$GPIOF + 0x24}] 0x00000050 0x000000F0
-
-        # PH6/PH7 = SPI5_SCK/MISO AF5, pull-down.
-        ::mmw [expr {$GPIOH + 0x00}] 0x0000A000 0x0000F000
-        ::mmw [expr {$GPIOH + 0x04}] 0 0x000000C0
-        ::mmw [expr {$GPIOH + 0x08}] 0x00005000 0x0000F000
-        ::mmw [expr {$GPIOH + 0x0C}] 0x0000A000 0x0000F000
-        ::mmw [expr {$GPIOH + 0x20}] 0x55000000 0xFF000000
-
-        # PH5 = active-low CS GPIO output.
-        _cs_high
-        ::mmw [expr {$GPIOH + 0x00}] 0x00000400 0x00000C00
-        ::mmw [expr {$GPIOH + 0x04}] 0 0x00000020
-        ::mmw [expr {$GPIOH + 0x08}] 0x00000C00 0x00000C00
-        ::mmw [expr {$GPIOH + 0x0C}] 0 0x00000C00
-
-        set bit 0x00100000
-        set v [::mrw $RCC_APB2RSTR]
-        mww $RCC_APB2RSTR [expr {$v | $bit}]
-        mww $RCC_APB2RSTR [expr {$v & ~$bit}]
-
-        # STM32H7 SPI v3, 8-bit frames, 4-frame RX threshold, fPCLK/4, mode 0.
-        mww [expr {$SPI5 + 0x00}] 0x00001000
-        mww [expr {$SPI5 + 0x18}] 0xFFFFFFFF
-        mww [expr {$SPI5 + 0x08}] 0x10000067
-        mww [expr {$SPI5 + 0x0C}] 0x04400000
-        mww [expr {$SPI5 + 0x04}] 0
-    }
-
     proc _read32 {addr} {
-        variable SPI5
         set len 32
         set frames [expr {$len + 4}]
         set words [expr {$frames / 4}]
         set cmd [expr {0x03 | ((($addr >> 16) & 0xff) << 8) | ((($addr >> 8) & 0xff) << 16) | (($addr & 0xff) << 24)}]
         set out {}
 
-        _cs_low
+        ::as11_nor_spi5::cs_low
         set status [catch {
-            mww [expr {$SPI5 + 0x00}] 0x00001000
-            mww [expr {$SPI5 + 0x18}] 0xFFFFFFFF
-            mww [expr {$SPI5 + 0x04}] $frames
-            mww [expr {$SPI5 + 0x00}] 0x00001001
+            mww [::as11_nor_spi5::register 0x00] 0x00001000
+            mww [::as11_nor_spi5::register 0x18] 0xFFFFFFFF
+            mww [::as11_nor_spi5::register 0x04] $frames
+            mww [::as11_nor_spi5::register 0x00] 0x00001001
 
             for {set wi 0} {$wi < $words} {incr wi} {
                 if {$wi == 0} {
@@ -124,12 +49,12 @@ namespace eval as11_keys {
                     set tx 0
                 }
                 _wait 0x00000002 "TXP"
-                mww [expr {$SPI5 + 0x20}] $tx
+                mww [::as11_nor_spi5::register 0x20] $tx
                 if {$wi == 0} {
-                    mww [expr {$SPI5 + 0x00}] 0x00001201
+                    mww [::as11_nor_spi5::register 0x00] 0x00001201
                 }
                 _wait 0x00000001 "RXP"
-                set rx [::mrw [expr {$SPI5 + 0x30}]]
+                set rx [::mrw [::as11_nor_spi5::register 0x30]]
                 if {$wi != 0} {
                     for {set j 0} {$j < 4} {incr j} {
                         lappend out [expr {($rx >> ($j * 8)) & 0xff}]
@@ -137,10 +62,10 @@ namespace eval as11_keys {
                 }
             }
             _wait 0x00000008 "EOT"
-            mww [expr {$SPI5 + 0x18}] 0xFFFFFFFF
-            mww [expr {$SPI5 + 0x00}] 0x00001000
+            mww [::as11_nor_spi5::register 0x18] 0xFFFFFFFF
+            mww [::as11_nor_spi5::register 0x00] 0x00001000
         } err]
-        _cs_high
+        ::as11_nor_spi5::cs_high
         if {$status != 0} {
             error $err
         }
@@ -193,15 +118,9 @@ namespace eval as11_keys {
         set addr [_key_offset $idx]
 
         set status [catch {
-            # Prefer a reset-halt for a clean state; fall back to a plain halt
-            # if reset-halt does not land (observed on secure boot / some debuggers).
-            catch {reset halt}
-            set _t [target current]
-            if {[$_t curstate] ne "halted"} { halt }
-            if {[llength [info commands freeze_iwdg]] != 0} {
-                catch {freeze_iwdg 0}
-            }
-            _setup_spi5
+            halt
+            ::as11_freeze_iwdg_and_check_halt
+            ::as11_nor_spi5::setup
 
             set key [_read32 $addr]
             if {[llength $key] != 32} {
@@ -216,7 +135,12 @@ namespace eval as11_keys {
             set hex
         } result opts]
 
+        # Secure boot removes SWD access during reset. Batch mode exits next;
+        # interactive sessions need polling restored for subsequent commands.
+        set interactive [expr {![info exists ::run_ocd_batch]}]
+        catch {poll off}
         catch {reset run}
+        if {$interactive} {catch {poll on}}
         if {$status != 0} {
             error $result
         }

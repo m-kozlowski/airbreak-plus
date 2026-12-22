@@ -16,13 +16,6 @@
 
 namespace eval as11_nor {
 
-variable AS11_NOR_GPIOF_BASE   0x58021400
-variable AS11_NOR_GPIOH_BASE   0x58021C00
-variable AS11_NOR_RCC_AHB4ENR  0x580244E0
-variable AS11_NOR_RCC_APB2ENR  0x580244F0
-variable AS11_NOR_RCC_APB2RSTR 0x58024498
-variable AS11_NOR_SPI5_BASE    0x40015000
-
 variable AS11_NOR_SIZE         0x01000000
 variable AS11_NOR_STUB_ADDR    0x24000000
 variable AS11_NOR_STUB_BUFFER  0x24001000
@@ -30,106 +23,9 @@ variable AS11_NOR_STUB_BUFSIZE 0x0007D000
 variable AS11_NOR_STUB_STACK   0x24080000
 variable AS11_NOR_STUB_DONE_PC -1
 
-variable AS11_NOR_MODER   0x00
-variable AS11_NOR_OTYPER  0x04
-variable AS11_NOR_OSPEEDR 0x08
-variable AS11_NOR_PUPDR   0x0C
-variable AS11_NOR_BSRR    0x18
-variable AS11_NOR_AFRL    0x20
-variable AS11_NOR_AFRH    0x24
-
-variable AS11_SPI_CR1  0x00
-variable AS11_SPI_CR2  0x04
-variable AS11_SPI_CFG1 0x08
-variable AS11_SPI_CFG2 0x0C
-variable AS11_SPI_SR   0x14
-variable AS11_SPI_IFCR 0x18
-
 variable AS11_NOR_STUB_PATH [file join \
     [file normalize [file join [file dirname [info script]] ..]] \
     build as11-nor-sram-reader.bin]
-
-proc _enable_clocks {} {
-    variable AS11_NOR_RCC_AHB4ENR
-    variable AS11_NOR_RCC_APB2ENR
-
-    # GPIOFEN bit 5, GPIOHEN bit 7, SPI5EN bit 20.
-    ::mmw $AS11_NOR_RCC_AHB4ENR 0x000000A0 0
-    ::mmw $AS11_NOR_RCC_APB2ENR 0x00100000 0
-
-    # Read back to let the clock enables settle before peripheral accesses.
-    ::mrw $AS11_NOR_RCC_AHB4ENR
-    ::mrw $AS11_NOR_RCC_APB2ENR
-}
-
-proc _reset_spi5 {} {
-    variable AS11_NOR_RCC_APB2RSTR
-
-    set reset_bit 0x00100000
-    set value [::mrw $AS11_NOR_RCC_APB2RSTR]
-    mww $AS11_NOR_RCC_APB2RSTR [expr {$value | $reset_bit}]
-    mww $AS11_NOR_RCC_APB2RSTR [expr {$value & ~$reset_bit}]
-}
-
-proc _config_gpio {} {
-    variable AS11_NOR_GPIOF_BASE
-    variable AS11_NOR_GPIOH_BASE
-    variable AS11_NOR_MODER
-    variable AS11_NOR_OTYPER
-    variable AS11_NOR_OSPEEDR
-    variable AS11_NOR_PUPDR
-    variable AS11_NOR_BSRR
-    variable AS11_NOR_AFRL
-    variable AS11_NOR_AFRH
-
-    # PF9 -> SPI5 MOSI, AF5.
-    ::mmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_MODER}]   0x00080000 0x000C0000
-    ::mmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_OTYPER}]  0x00000000 0x00000200
-    ::mmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_OSPEEDR}] 0x00040000 0x000C0000
-    ::mmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_PUPDR}]   0x00080000 0x000C0000
-    ::mmw [expr {$AS11_NOR_GPIOF_BASE + $AS11_NOR_AFRH}]    0x00000050 0x000000F0
-
-    # PH6/PH7 -> SPI5 SCK/MISO, AF5.
-    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_MODER}]   0x0000A000 0x0000F000
-    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_OTYPER}]  0x00000000 0x000000C0
-    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_OSPEEDR}] 0x00005000 0x0000F000
-    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_PUPDR}]   0x0000A000 0x0000F000
-    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_AFRL}]    0x55000000 0xFF000000
-
-    # PH5 -> push-pull GPIO output for active-low chip select. Set it high
-    # before switching the pin to output mode.
-    mww [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_BSRR}] 0x00000020
-    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_MODER}]   0x00000400 0x00000C00
-    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_OTYPER}]  0x00000000 0x00000020
-    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_OSPEEDR}] 0x00000C00 0x00000C00
-    ::mmw [expr {$AS11_NOR_GPIOH_BASE + $AS11_NOR_PUPDR}]   0x00000000 0x00000C00
-}
-
-proc _config_spi5 {} {
-    variable AS11_NOR_SPI5_BASE
-    variable AS11_SPI_CR1
-    variable AS11_SPI_CR2
-    variable AS11_SPI_CFG1
-    variable AS11_SPI_CFG2
-    variable AS11_SPI_SR
-    variable AS11_SPI_IFCR
-
-    # STM32H7 SPI v3: 8-bit frames, four-frame FIFO threshold, fPCLK/4,
-    # software NSS, mode 0, full duplex.
-    mww [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_CR1}]  0x00000000
-    mww [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_IFCR}] 0xFFFFFFFF
-    mww [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_CR1}]  0x00001000
-    mww [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_CFG1}] 0x10000067
-    mww [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_CFG2}] 0x04400000
-    mww [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_CR2}]  0x00000000
-
-    set cfg2 [::mrw [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_CFG2}]]
-    if {($cfg2 & 0x00400000) == 0} {
-        set cr1 [::mrw [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_CR1}]]
-        set sr [::mrw [expr {$AS11_NOR_SPI5_BASE + $AS11_SPI_SR}]]
-        error [format "SPI5 MASTER did not stick: CR1=0x%08X CFG2=0x%08X SR=0x%08X" $cr1 $cfg2 $sr]
-    }
-}
 
 proc _prepare_hardware {} {
     variable AS11_NOR_XPSR
@@ -138,10 +34,7 @@ proc _prepare_hardware {} {
     ::as11_freeze_iwdg_and_check_halt
     set AS11_NOR_XPSR [::as11_sram::xpsr_name]
     ::as11_sram::disable_mpu
-    _enable_clocks
-    _config_gpio
-    _reset_spi5
-    _config_spi5
+    ::as11_nor_spi5::setup
     echo "Air11 NOR SPI5 ready: SCK=PH6 MISO=PH7 MOSI=PF9 CS=PH5"
 }
 
