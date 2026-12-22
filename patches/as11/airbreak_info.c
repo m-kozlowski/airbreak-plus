@@ -66,7 +66,7 @@ static int openfgbl_write_version(void *context, void *encoder)
 {
     unsigned char value[13];
     unsigned char *p = value;
-    if (!openfgbl_available(context)) return 0;
+
     *p++ = '"';
     for (unsigned int i = 8; i < 11; ++i) {
         if (i != 8) *p++ = '.';
@@ -97,7 +97,6 @@ const rpc_object_t openfgbl_version_rpc_object
 static int openfgbl_write_policy(void *context, void *encoder)
 {
     unsigned char value[3];
-    if (!openfgbl_available(context)) return 0;
     const rpc_json_span_t span = {value, append_decimal_byte(value, OPENFGBL_MANIFEST[11])};
     return json_encoder_write_raw_span(context, encoder, &span);
 }

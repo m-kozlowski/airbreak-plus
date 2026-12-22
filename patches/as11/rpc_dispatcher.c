@@ -57,12 +57,6 @@ rpc_object_table[RPC_OBJECT_CAPACITY + 1u]
         0xFFFFFFFFu,
     };
 
-static int formatter_is_resolved(void *self)
-{
-    /* A table match already resolved the object; providers gate availability. */
-    return 1;
-}
-
 static int formatter_is_available(void *self)
 {
     const rpc_object_t *object = ((object_formatter_t *)self)->object;
@@ -122,15 +116,14 @@ static int formatter_write_error(
 }
 
 static const formatter_vtable_t formatter_vtable = {
-    0,
-    0,
-    formatter_is_resolved,
-    formatter_is_available,
-    formatter_get_dataitem_var_id,
-    formatter_write_value,
-    formatter_write_schema,
-    formatter_apply_value,
-    formatter_write_error,
+    /* Top-level Get checks is_resolved before emitting the member name. */
+    .is_resolved = formatter_is_available,
+    .is_available = formatter_is_available,
+    .get_dataitem_var_id = formatter_get_dataitem_var_id,
+    .write_value = formatter_write_value,
+    .write_schema = formatter_write_schema,
+    .apply_value = formatter_apply_value,
+    .write_error = formatter_write_error,
 };
 
 static int name_equals(
