@@ -50,12 +50,17 @@ class Layer:
     """Options of one configuration source."""
     # "local", "preset" or "command line".
     source: str
-    # Local options file or preset; None for the command line.
+    # None for the command line or an unnamed preset.
     path: Path
     # Presets this source selects itself, as written; their layers precede it.
     presets: tuple
     # Options of the source without its --preset selections.
     options: tuple
+
+    @classmethod
+    def from_args(cls, source, path, tokens):
+        presets, options = split_presets(tokens)
+        return cls(source, path, tuple(presets), tuple(options))
 
 
 def read_options(path):
@@ -115,46 +120,63 @@ def check(parser, options, path):
             raise ValueError("%s: %s" % (path, exc)) from None
 
 
-def preset_layers(platform, presets, directory, parser=None, chain=()):
-    """Layers of the selected presets, in order; the presets a preset selects precede it."""
+def preset_layers(platform, presets, directory, parser=None, chain=(), *, draft=None):
+    """Expand bases in order, checking cycles against the preset being edited too."""
     layers = []
     for preset in presets:
-        path = preset_path(platform, preset, directory)
-        if path in chain:
+        # A newly saved user preset will shadow a built-in preset of the same name.
+        if draft is not None and preset == draft.stem:
+            path = draft
+        else:
+            path = preset_path(platform, preset, directory)
+        if path in chain or path == draft:
             raise ValueError("preset cycle: " + " -> ".join(map(str, chain + (path,))))
-        nested, options = split_presets(read_options(path))
-        check(parser, options, path)
-        layers += preset_layers(platform, nested, path.parent, parser, chain + (path,))
-        layers.append(Layer("preset", path, tuple(nested), tuple(options)))
+        layer = Layer.from_args("preset", path, read_options(path))
+        check(parser, layer.options, path)
+        layers += preset_layers(platform, layer.presets, path.parent, parser, chain + (path,), draft=draft)
+        layers.append(layer)
     return layers
 
 
 def config_layers(platform, argv, local_parser=None, preset_parser=None):
-    """Configuration layers of a platform name, lowest precedence first.
+    """Configuration layers, lowest precedence first.
 
-    The local options file comes first, then the presets selected on the
-    command line, then the other command-line arguments. The presets that the
-    local file or the command line selects precede it. Parsers, when given,
-    validate the local options and the options of each preset.
+    The local options file comes first. The caller supplies command-line
+    tokens or an in-memory preset Layer. Each source follows its own bases.
     """
     path = REPO / LOCAL_FILES[platform]
     try:
         local = read_options(path)
     except FileNotFoundError:
         local = []
-    local_presets, local = split_presets(local)
-    check(local_parser, local, path)
-    presets, argv = split_presets(argv)
-    return (preset_layers(platform, local_presets, REPO, preset_parser)
-            + [Layer("local", path, tuple(local_presets), tuple(local))]
-            + preset_layers(platform, presets, Path.cwd(), preset_parser)
-            + [Layer("command line", None, tuple(presets), tuple(argv))])
+    local = Layer.from_args("local", path, local)
+    check(local_parser, local.options, path)
+    if isinstance(argv, Layer):
+        top = argv
+        draft = top.path.resolve() if top.path else None
+        directory = top.path.parent if top.path else REPO / preset_dirs(platform)[0]
+        check(preset_parser, top.options, draft or "preset")
+    else:
+        top = Layer.from_args("command line", None, argv)
+        draft = None
+        directory = Path.cwd()
+    return (preset_layers(platform, local.presets, REPO, preset_parser) + [local]
+            + preset_layers(platform, top.presets, directory, preset_parser, draft=draft) + [top])
+
+
+def layer_args(layers, *, include_local=True):
+    """Flatten resolved options. Make loads the local file and its bases itself."""
+    if not include_local:
+        for i, layer in enumerate(layers):
+            if layer.source == "local":
+                layers = layers[i + 1:]
+                break
+    return [arg for layer in layers for arg in layer.options]
 
 
 def patch_args(platform, argv, local_parser=None, preset_parser=None):
     """Arguments in the order the patcher parses them; see config_layers()."""
-    return [option for layer in config_layers(platform, argv, local_parser, preset_parser)
-            for option in layer.options]
+    return layer_args(config_layers(platform, argv, local_parser, preset_parser))
 
 
 def format_value(value, syntax):
@@ -179,8 +201,7 @@ def effective_args(platform, layers):
     """
     for layer in layers:
         check(layer_parser(platform, layer), layer.options, layer.path or layer.source)
-    return local_options_parser(platform).parse_args(
-        [option for layer in layers for option in layer.options])
+    return local_options_parser(platform).parse_args(layer_args(layers))
 
 
 def layer_values(platform, layer):

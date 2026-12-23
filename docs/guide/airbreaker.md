@@ -136,6 +136,8 @@ bottom. You can drag the divider between them.
   `--patch-target-rh`.
 - **Hover** a patch for its option name, default, parameters, what it requires
   and what requires it, and which file sets it now.
+- **Left-click** a checkbox to toggle it and set its value explicitly.
+  **Right-click** to restore inheritance.
 - Ticking a patch also ticks the patches it needs; unticking one unticks the
   patches that need it. The status line says which ones changed.
 - **Preset (optional)**: pick a user preset from the list, or leave the field
@@ -166,10 +168,8 @@ bottom. You can drag the divider between them.
 - **Build with OpenFGBL** (Air11) includes [OpenFGBL](as11/openfgbl.md#build)
   in a full image even if the backup has no bootloader. AirBreaker
   remembers this choice separately from your patch preset.
-- **Build** runs Make with every patch and parameter as shown, through
-  `AIR10_PATCH_ARGS` or `AIR11_PATCH_ARGS`, and does not save the preset. Make
-  builds the payloads when needed and rebuilds the image only when the options
-  or the input change.
+- **Build** runs Make with the current preset, including unsaved edits.
+  Make rebuilds the image when the options or the input change.
 - **Stop** ends the running command. **Verbose** (`V=1`) lists what each patch did.
 
 **Flash device (bottom right)**
@@ -291,11 +291,7 @@ longer start, recovery requires SWD.
 4. On Air11, tick **Build with OpenFGBL** to replace the bootloader in
    the image. This is required for a first installation on a device with
    the [factory 2.1.0 bootloader](as11/quickstart.md#1-check-the-bootloader).
-5. If the Air11 image you are building uses OpenFGBL or has no bootloader,
-   untick all factory bootloader patches under **Miscellaneous**.
-   **Add bootloader support for firmware dump and restore over CAN**
-   is on by default and stops the build if left ticked.
-6. Press **Build**. On the first OpenFGBL build, choose **View license**
+5. Press **Build**. On the first OpenFGBL build, choose **View license**
    to read the terms, then **Accept** to continue or **Cancel** to stop.
 
 The first build compiles the payloads and can take a few minutes. The

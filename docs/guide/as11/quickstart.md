@@ -142,9 +142,7 @@ default build contains and choose others, see
 
 To build in [AirBreaker](../airbreaker.md#building-a-firmware-image),
 select your backup as **Input firmware**. Tick **Build with OpenFGBL**
-for 2.1.0 and leave it off for 1.1.0. If you build with OpenFGBL or
-use `as11-apcx.bin`, untick **Add bootloader support for firmware dump
-and restore over CAN** under **Miscellaneous**.
+for 2.1.0 and leave it off for 1.1.0.
 
 ## 4. Install
 

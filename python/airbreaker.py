@@ -1,11 +1,9 @@
-"""AirBreaker: Air10 and Air11 patch selection, builds, flashing and dumps.
+"""AirBreaker: patch selection, builds, flashing and dumps.
 
-Patch declarations and configuration come from lib.patch_options and lib.patch_config.
-Build passes the full form selection to Make; saving a preset is a separate operation
-that retains only its own options and base preset selections. SWD actions use run-ocd.sh
-and the selected platform's Tcl commands; on Windows, Make and OpenOCD run in WSL. UART,
-CAN, TCP bridge and BLE actions run the repository's Python tools with this window's
-interpreter.
+Build uses the current preset in memory. Save writes its base selections and
+own options. SWD actions use run-ocd.sh and the selected platform's Tcl commands.
+On Windows, Make and OpenOCD run in WSL. UART, CAN, TCP bridge and BLE actions
+run the repository's Python tools with this window's interpreter.
 """
 import filecmp
 import json
@@ -428,8 +426,9 @@ class App(tk.Tk):
         self.checks = {}    # patch option -> Checkbutton, bold when this preset sets it
         self.name = ""          # empty for a form that has not been named as a preset
         self.base = []          # presets this preset selects (--preset); they apply under it
-        self.underlying = {}    # option -> value from the local options file and the base presets
-        self.explicit = set()   # options the preset file sets itself: kept even where they equal self.underlying
+        self.inherited = []    # resolved local and base preset layers
+        self.underlying = {}   # values shown for options the preset leaves out
+        self.explicit = set()   # saved or clicked options, kept even when equal to the inherited value
         self.platform_values = {}   # e.g. an existing preset's --all-patches fallback
         self.sources = {}       # option -> the file under this preset that sets it
         self.local_options = ()   # what the platform's local options file sets, shown as a note
@@ -442,7 +441,7 @@ class App(tk.Tk):
         self.in_wsl = False     # the running command runs in WSL, where stop_in_wsl() ends it
         self.hints = []         # LOG_HINTS matched by the running command's output
         self.lines = queue.Queue()
-        self.error = ""         # why shown() found an invalid value
+        self.error = ""         # why the current preset is invalid
 
         bold = tkfont.nametofont("TkDefaultFont").copy()
         bold.configure(weight="bold")
@@ -568,9 +567,7 @@ class App(tk.Tk):
         self.openfgbl_box = ttk.Checkbutton(patch, text="Build with OpenFGBL", variable=self.openfgbl,
                                            command=self.update_steps)
         Tooltip(self.openfgbl_box, lambda: wrap_lines(
-            "Build a full image with OpenFGBL and the model definition and application from your backup. "
-            "Under Miscellaneous, untick the factory bootloader patches, including "
-            "'Add bootloader support for firmware dump and restore over CAN'."))
+            "Build a full image with OpenFGBL and the model definition and application from your backup."))
         self.load_build_settings(settings)
         actions = ttk.Frame(patch)
         actions.grid(row=3, column=0, columnspan=3, sticky="w", pady=(8, 0))
@@ -742,7 +739,6 @@ class App(tk.Tk):
         self.output = os.path.join(REPO, *self.target["output"].split("/"))
         self.default_backup = os.path.join(REPO, self.target["backup"])
         self.parameters = [(parameter, patch) for patch in self.platform.patches() for parameter in patch.parameters]
-        self.options = [patch.option for patch in self.platform.patches()] + [p.option for p, _ in self.parameters]
         self.required_by = {p.option: [other.option for other in self.platform.patches() if p.option in other.requires]
                             for p in self.platform.patches()}
 
@@ -811,7 +807,9 @@ class App(tk.Tk):
                                 style="Patch.TCheckbutton",
                                 command=lambda: self.toggled(patch.option))
         check.grid(row=row, column=0, sticky="w")
-        Tooltip(check, lambda: self.tooltip_text(patch))   # shows the option name
+        tip = Tooltip(check, lambda: self.tooltip_text(patch))
+        check.bind("<<ContextMenu>>", tip.hide)
+        check.bind("<<ContextMenu>>", lambda _: self.toggled(patch.option, inherit=True), add="+")
         self.checks[patch.option] = check
         if patch.deprecated:
             ttk.Label(frame, text="Deprecated, only applied with --force-deprecated: " + patch.deprecated,
@@ -851,58 +849,37 @@ class App(tk.Tk):
             parts.append("Required by: " + ", ".join("--" + o for o in self.required_by[patch.option]))
         if patch.deprecated:
             parts.append(wrap_lines("Deprecated: " + patch.deprecated))
-        values = self.shown()
-        own = self.own_values(values) if values is not None else {}
+        own = self.own_values() or {}
         if patch.option in own:
-            parts.append("Set by this preset")
+            inherited = "on" if self.underlying[patch.option] else "off"
+            parts.append("Set by this preset. Right-click to inherit (%s)." % inherited)
         elif patch.option in self.sources:
             parts.append("Set by " + self.sources[patch.option])
         return "\n\n".join(parts)
 
-    # Values: dicts from option name to the parsed value, as patch_config.layer_values() returns them.
-
-    def layers(self, base, name=None):
-        """Local configuration followed by the selected base presets."""
-        preset_parser = patch_config.options_parser(self.platform)
-        layers = [layer for layer in patch_config.config_layers(
-            self.platform.name, [], patch_config.local_options_parser(self.platform), preset_parser)
-            if layer.source != "command line"]
-        base_layers = patch_config.preset_layers(self.platform.name, base, self.user_presets_dir, preset_parser)
-        name = name or self.name
-        # the local options file may select this preset too, as make allows; a base preset may not
-        if name and (name in base or preset_path(self.platform, name).resolve() in [layer.path for layer in base_layers]):
-            raise ValueError("preset %s selects itself through %s" % (name, " + ".join(base)))
-        return layers + base_layers
+    def preset(self, name, base, own):
+        path = preset_path(self.platform, name) if name else None
+        return patch_config.Layer("preset", path, tuple(base), tuple(patch_config.option_args(self.platform, own)))
 
     def set_base(self, base):
-        """Reads what applies under this preset with these base presets. Raises OSError or ValueError."""
-        layers = self.layers(base)
-        # Keep a preset's global fallback (e.g. --all-patches n) without turning
-        # its inherited switch values into explicit overrides when it is saved.
-        fallback = patch_config.Layer("preset", None, (),
-                                      tuple(patch_config.option_args(self.platform, self.platform_values)))
-        args = patch_config.effective_args(self.platform, layers + [fallback])
+        """Show inherited options under the preset's own global fallback."""
+        preset = self.preset(self.name, base, self.platform_values)
+        layers = patch_config.config_layers(self.platform.name, preset)
+        args = patch_config.effective_args(self.platform, layers)
+        self.inherited = layers[:-1]
+        self.base = list(base)
         self.underlying = {p.option: self.platform.selected(args, p) for p in self.platform.patches()}
         self.underlying.update((p.option, getattr(args, patch_options.dest(p.option))) for p, _ in self.parameters)
-        self.sources = {}
-        for layer in layers:
-            for option in patch_config.layer_values(self.platform, layer):
-                if option in self.options:
-                    self.sources[option] = layer_label(layer)
-        local = [layer for layer in layers if layer.source == "local"][0]
+        self.sources = {option: layer_label(layer) for layer in self.inherited
+                        for option in patch_config.layer_values(self.platform, layer)}
+        local = next(layer for layer in self.inherited if layer.source == "local")
         self.local_options = tuple("--preset " + preset for preset in local.presets) + local.options
-        self.base = list(base)
 
-    def shown(self):
-        """Full effective form values, parsed with the shared option declarations; None for invalid input."""
+    def own_values(self):
+        """Read the fields this preset sets, including overrides equal to the base."""
         tokens = []
-        for patch in self.platform.patches():
-            tokens += ["--" + patch.option, "y" if self.enabled[patch.option].get() else "n"]
-        for parameter, patch in self.parameters:
+        for parameter, _ in self.parameters:
             text = self.params[parameter.option].get().strip()
-            if parameter.value.repeat:
-                for item in self.underlying[parameter.option] or ():
-                    tokens += ["--" + parameter.option, patch_config.format_value(item, parameter.value)]
             if text:
                 try:
                     items = shlex.split(text) if parameter.value.repeat else [text]
@@ -912,27 +889,35 @@ class App(tk.Tk):
                 for item in items:
                     tokens += ["--" + parameter.option, item]
         try:
-            args = vars(patch_config.options_parser(self.platform).parse_args(tokens))
+            args = patch_config.options_parser(self.platform).parse_args(tokens)
         except ValueError as exc:
             self.error = str(exc)
             return None
-        values = {option: args[patch_options.dest(option)] for option in self.options}
-        return values
 
-    def own_values(self, values):
-        """What the preset file stores: the options it sets itself and those that differ from what applies
-        under it."""
-        own = {option: value for option, value in values.items()
-               if option in self.explicit or value != self.underlying[option]}
+        own = self.platform_values.copy()
+        for option, field in self.enabled.items():
+            value = field.get()
+            if option in self.explicit or value != self.underlying[option]:
+                own[option] = value
         for parameter, _ in self.parameters:
+            option = parameter.option
+            value = getattr(args, patch_options.dest(option))
             if parameter.value.repeat:
-                # Repeated options append to the base; the field edits only the additions.
-                added = (values[parameter.option] or [])[len(self.underlying[parameter.option] or ()):]
-                if added:
-                    own[parameter.option] = added
-                else:
-                    own.pop(parameter.option, None)
-        return {**self.platform_values, **own}
+                # The field holds only the entries appended by this preset.
+                if value:
+                    own[option] = value
+            elif option in self.explicit or value != self.underlying[option]:
+                own[option] = value
+        return own
+
+    def validated_layers(self, name, own):
+        """Validate the current preset with the same configuration for Save and Build."""
+        preset = self.preset(name, self.base, own)
+        layers = patch_config.config_layers(self.platform.name, preset)
+        errors = self.platform.dependency_errors(patch_config.effective_args(self.platform, layers))
+        if errors:
+            raise ValueError("\n".join(errors))
+        return layers
 
     def preset_text(self, own):
         return HEADER + "\n" + patch_config.option_text(self.platform, own, self.base)
@@ -954,8 +939,8 @@ class App(tk.Tk):
         self.refresh()
 
     def dirty(self):
-        values = self.shown()
-        return values is None or self.preset_text(self.own_values(values)) != self.saved_text
+        own = self.own_values()
+        return own is None or self.preset_text(own) != self.saved_text
 
     def backup_warning(self):
         path = self.backup.get().strip()
@@ -990,11 +975,10 @@ class App(tk.Tk):
         for parameter, patch in self.parameters:
             self.param_widgets[parameter.option].state(
                 ["!disabled"] if self.enabled[patch.option].get() else ["disabled"])
-        values = self.shown()
-        if values is None:
+        own = self.own_values()
+        if own is None:
             self.cmdline.set("Invalid value: %s" % self.error)
             return
-        own = self.own_values(values)
         for patch in self.platform.patches():
             self.checks[patch.option].config(style="Changed.Patch.TCheckbutton" if patch.option in own else "Patch.TCheckbutton")
         self.cmdline.set(shlex.join(patch_config.option_args(self.platform, own, self.base)))
@@ -1004,7 +988,12 @@ class App(tk.Tk):
                    " - " + self.name if self.name else "", " *" if self.dirty() else ""))
         self.update_steps()
 
-    def toggled(self, option):
+    def toggled(self, option, *, inherit=False):
+        if inherit:
+            self.explicit.discard(option)
+            self.enabled[option].set(self.underlying[option])
+        else:
+            self.explicit.add(option)
         changed = []
         on = self.enabled[option].get()
         self.follow(option, on, changed)
@@ -1035,9 +1024,9 @@ class App(tk.Tk):
             if name and path.is_file():
                 text = path.read_text(encoding="utf-8")
                 self.foreign = not text.startswith(HEADER)
-                base, options = patch_config.split_presets(patch_config.read_options(path))
-                own = patch_config.layer_values(self.platform, patch_config.Layer("preset", path, tuple(base),
-                                                                             tuple(options)))
+                preset = patch_config.Layer.from_args("preset", path, patch_config.read_options(path))
+                base = preset.presets
+                own = patch_config.layer_values(self.platform, preset)
                 status = "Loaded %s" % path
             else:
                 status = "New preset %s" % name if name else ""
@@ -1052,10 +1041,8 @@ class App(tk.Tk):
             self.underlying = {p.option: self.platform.selected(defaults, p) for p in self.platform.patches()}
             self.underlying.update((p.option, getattr(defaults, patch_options.dest(p.option)))
                                    for p, _ in self.parameters)
-            self.sources, self.local_options = {}, ()
+            self.sources, self.local_options, self.inherited = {}, (), []
             status = "Could not read %s" % path.name
-        own = {option: value for option, value in own.items()
-               if option in self.options or option in self.platform_values}
         self.explicit = set(own)
         # an untouched new preset is not a change; one that could not be read always is
         self.saved_text = None if status.startswith("Could") else self.preset_text(own)
@@ -1085,25 +1072,19 @@ class App(tk.Tk):
 
     def base_changed(self):
         """Shows the new base preset with the options this preset sets itself on top."""
-        values = self.shown()
-        if values is None:
+        own = self.own_values()
+        if own is None:
             messagebox.showerror(TITLE, "Fix the invalid value first:\n\n%s" % self.error)
             self.base_var.set(" + ".join(self.base) or NO_BASE)
             return
-        own = self.own_values(values)
         choice = self.base_var.get()
-        old = self.base
         try:
             self.set_base([] if choice == NO_BASE else [choice])
         except (OSError, ValueError) as exc:
             messagebox.showerror(TITLE, "Preset %s could not be used:\n\n%s" % (choice, exc))
-            try:
-                self.set_base(old)
-            except (OSError, ValueError):   # the old base changed on disk as well
-                self.load_preset(self.name)
-                return
-        self.apply({option: value for option, value in own.items()
-                    if option in self.explicit or value != self.underlying[option]})
+            self.base_var.set(" + ".join(self.base) or NO_BASE)
+            return
+        self.apply(own)
 
     def reload(self):
         if self.dirty() and not messagebox.askyesno(TITLE, "Discard the unsaved changes?"):
@@ -1134,21 +1115,15 @@ class App(tk.Tk):
         if not PRESET_NAME.match(name):
             messagebox.showerror(TITLE, "Not saved: " + PRESET_NAME_RULE)
             return False
-        values = self.shown()
-        if values is None:
+        own = self.own_values()
+        if own is None:
             messagebox.showerror(TITLE, "Not saved:\n\n%s" % self.error)
             return False
-        own = self.own_values(values)
         path = preset_path(self.platform, name)
-        try:   # validate the whole configuration as the patcher will see it
-            layer = patch_config.Layer("preset", path, tuple(self.base),
-                                       tuple(patch_config.option_args(self.platform, own)))
-            errors = self.platform.dependency_errors(
-                patch_config.effective_args(self.platform, self.layers(self.base, name) + [layer]))
+        try:
+            self.validated_layers(name, own)
         except (OSError, ValueError) as exc:
-            errors = [str(exc)]
-        if errors:
-            messagebox.showerror(TITLE, "Not saved:\n\n%s" % "\n".join(errors))
+            messagebox.showerror(TITLE, "Not saved:\n\n%s" % exc)
             return False
         if name in patch_config.preset_files(self.platform.name) and not path.is_file() and not messagebox.askyesno(
                 TITLE, "A user preset named %s replaces the built-in preset %s, also for make.\n\nSave anyway?"
@@ -1166,18 +1141,12 @@ class App(tk.Tk):
         except OSError as exc:
             messagebox.showerror(TITLE, "Not saved:\n\n%s" % exc)
             return False
-        if name != self.name:
-            self.name = name
-            self.preset_var.set(name)
-            self.preset_box.config(values=user_presets(self.platform))
-            self.base_box.config(values=[NO_BASE] + [p for p in patch_config.preset_files(self.platform.name)
-                                                     if p != name])
+        renamed = name != self.name
+        # The local options file can itself select the preset we just wrote.
+        self.load_preset(name)
+        if renamed:
             self.save_settings()
-        self.foreign = False
-        self.explicit = set(own)
-        self.saved_text = text
         self.status.config(text="Saved %s" % path)
-        self.refresh()
         return True
 
     def browse(self, var, saving, filetypes=(("Firmware image", "*.bin"), ("All files", "*.*"))):
@@ -1234,15 +1203,20 @@ class App(tk.Tk):
             return
         if not self.ensure_wsl_tools():
             return
-        values = self.shown()
-        if values is None:
+        own = self.own_values()
+        if own is None:
             messagebox.showerror(TITLE, self.error)
             return
-        options = patch_config.option_args(self.platform, values)
-        errors = self.platform.dependency_errors(patch_config.options_parser(self.platform).parse_args(options))
-        if errors:
-            messagebox.showerror(TITLE, "Cannot build:\n\n" + "\n".join(errors))
+        try:
+            layers = self.validated_layers(self.name, own)
+            if layers[:-1] != self.inherited:
+                self.set_base(self.base)
+                self.apply(own)
+                raise ValueError("Local options or base presets changed. Review the updated selection and build again.")
+        except (OSError, ValueError) as exc:
+            messagebox.showerror(TITLE, "Cannot build:\n\n%s" % exc)
             return
+        options = patch_config.layer_args(layers, include_local=False)
         self.save_settings()
         path = make_input(infile)
         if path is None:   # make cannot take the path (spaces, special characters): work from a copy
@@ -1264,7 +1238,7 @@ class App(tk.Tk):
                 return
         openfgbl = self.openfgbl.get()
         command = make_command(self.target, path, options, self.verbose.get(), openfgbl)
-        key = self.build_key(values)
+        key = self.build_key(layers)
 
         def build():
             if openfgbl and not self.confirm_openfgbl_license():
@@ -1291,11 +1265,13 @@ class App(tk.Tk):
         self.append("OpenFGBL build cancelled.", "warn")
         return False
 
-    def build_key(self, values=None):
-        values = self.shown() if values is None else values
-        if values is None:
-            return None
-        return (self.platform.name, self.openfgbl.get(), tuple(patch_config.option_args(self.platform, values)),
+    def build_key(self, layers=None):
+        if layers is None:
+            own = self.own_values()
+            if own is None:
+                return None
+            layers = self.inherited + [self.preset(self.name, self.base, own)]
+        return (self.platform.name, self.openfgbl.get(), tuple(patch_config.layer_args(layers)),
                 file_id(self.infile.get().strip()))
 
     def ensure_wsl_tools(self):

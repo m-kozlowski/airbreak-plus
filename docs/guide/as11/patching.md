@@ -186,9 +186,8 @@ make as11 OPENFGBL=1
 ```
 
 For the same build in [AirBreaker](../airbreaker.md#building-a-firmware-image),
-tick **Build with OpenFGBL** and untick the factory bootloader patches
-under **Miscellaneous**. The first build with OpenFGBL asks you to
-accept its [license](openfgbl.md#build).
+tick **Build with OpenFGBL**. The first build with OpenFGBL asks you
+to accept its [license](openfgbl.md#build).
 
 Over CAN or Bluetooth the installed bootloader stays as it is, so plain
 `make as11` is enough there.
@@ -198,8 +197,7 @@ full log of the last build. Add `V=1` to see the full log in the
 terminal as well. For an input with OpenFGBL or without a bootloader,
 the line `patch-fgbl-service [SKIP]` is expected, because there is no
 factory bootloader to extend. A patch that you switch on explicitly
-stops the build instead of being skipped, so in AirBreaker or a preset,
-switch fgbl-service off for such inputs.
+stops the build if it cannot be applied.
 
 ### Without make
 
