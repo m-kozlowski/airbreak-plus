@@ -4,7 +4,6 @@
 extern int variable_get_by_id(int);
 extern void variable_set_by_id(int, int);
 extern void variable_set_member_clear_by_index(int, int);
-extern int gui_inactivity_filter(void *, int);
 extern const unsigned char learn_targets_page, learn_targets_results_page;
 extern const unsigned short learn_targets_prompt_index;
 
@@ -20,16 +19,10 @@ int learn_targets_stop_button(unsigned event, unsigned held_ms)
     return 1;
 }
 
-/* Feed activity event 12 to both timers during learning. ZRM 9 -> 4 does not
- * reset them, so an expired timer could fire immediately afterward.
- */
-int learn_targets_inactivity(void *timer, int event)
+/* Returning to therapy from learning does not restart the GUI timers. */
+int learn_targets_active(void)
 {
-    if (variable_get_by_id(VAR_ID_ZRM) != 9)
-        return gui_inactivity_filter(timer, event);
-
-    gui_inactivity_filter(timer, 12);
-    return event == 10 || event == 11 ? 0 : event;
+    return variable_get_by_id(VAR_ID_ZRM) == 9;
 }
 
 static int learning(void)

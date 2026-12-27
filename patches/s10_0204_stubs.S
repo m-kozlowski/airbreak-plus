@@ -13,6 +13,7 @@
 
 // Front-panel input singleton
 NSTUB(0x08055EEB, front_panel_input_init)
+NSTUB(0x08046E9F, gui_inactivity_filter)
 
 // Stock bilevel and iVAPS pressure waveforms
 NSTUB(0x08077829, therapy_variable_get)

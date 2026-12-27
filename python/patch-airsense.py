@@ -109,29 +109,37 @@ class ASFirmwarePatches(CompiledPayloadMixin):
     # Layout filenames omit the family, so identify the full CDX before using one.
     # callbacks: table offset and stock count including ID zero.
     # buttons: singleton constructor and GUI take-pending-event calls.
+    # inactivity: GUI filters for page return and clinical menu exit.
     CDX_PATCH_VERSIONS = {
         'SX584-0204': dict(callbacks=(0x50888, 38), buttons=(0x56218, 0xd061c),
+                           inactivity=dict(page=0x4711e, clinical=0x47128),
                            uart_stream_schema=(0xe2f24, 0x080bced1)),
         'SX584-0205': dict(callbacks=(0x50888, 38), buttons=(0x56218, 0xd08fc),
+                           inactivity=dict(page=0x4711e, clinical=0x47128),
                            uart_stream_schema=(0xe3188, 0x080bd1b1)),
         'SX567-0302': dict(callbacks=(0x757e0, 30), buttons=(0x82124, 0xea0b0),
+                           inactivity=dict(page=0x6d8d2, clinical=0x6d8dc),
                            uart_stream_schema=(0xfb3e0, 0x080d947d)),
         'SX567-0305': dict(callbacks=(0x75f4c, 30), buttons=(0x828ac, 0xea8ac),
+                           inactivity=dict(page=0x6e002, clinical=0x6e00c),
                            uart_stream_schema=(0xfbb28, 0x080d9c6d)),
         'SX567-0306': dict(callbacks=(0x75f48, 30), buttons=(0x8282c, 0xea7c8),
+                           inactivity=dict(page=0x6e002, clinical=0x6e00c),
                            uart_stream_schema=(0xfbb2c, 0x080d9b81)),
         'SX567-0401': dict(callbacks=(0x75f48, 30), buttons=(0x8282c, 0xeaa28),
+                           inactivity=dict(page=0x6e002, clinical=0x6e00c),
                            uart_stream_schema=(0xfbd8c, 0x080d9de1)),
         'SX567-0402': dict(callbacks=(0x75f48, 30), buttons=(0x8282c, 0xeaca0),
+                           inactivity=dict(page=0x6e002, clinical=0x6e00c),
                            uart_stream_schema=(0xfc034, 0x080da059)),
     }
-    # Page getter, default-page load, and the two inactivity-filter calls.
+    # Page getter and default-page load.
     LEARN_TARGETS_HOOK_SITES = {
-        'SX567-0302': (0x6dbc6, 0x63534, (0x6d8d2, 0x6d8dc)),
-        'SX567-0305': (0x6e2f6, 0x63c58, (0x6e002, 0x6e00c)),
-        'SX567-0306': (0x6e2f6, 0x63c58, (0x6e002, 0x6e00c)),
-        'SX567-0401': (0x6e2f6, 0x63c58, (0x6e002, 0x6e00c)),
-        'SX567-0402': (0x6e2f6, 0x63c58, (0x6e002, 0x6e00c)),
+        'SX567-0302': (0x6dbc6, 0x63534),
+        'SX567-0305': (0x6e2f6, 0x63c58),
+        'SX567-0306': (0x6e2f6, 0x63c58),
+        'SX567-0401': (0x6e2f6, 0x63c58),
+        'SX567-0402': (0x6e2f6, 0x63c58),
     }
     BUTTON_EVENTS = {
         'start_stop': 1,
@@ -184,6 +192,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         self.variable_callbacks = {}
         self.variable_callback_handlers = {}
         self.button_handlers = {}
+        self.gui_inactivity_requests = {}
         self.keep_backlight_enabled = False
         self.keep_backlight_requests = {}
         self._init_compiled_payloads()
@@ -681,10 +690,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             raise ValueError('custom menu preview requires two distinct numeric variables')
         if any(entry[:2] == (source_id, target_id) for entry in self.custom_menu_previews):
             raise ValueError('custom menu preview: duplicate binding %s -> %s' % (source, target))
-        if payload not in self.applied_payloads:
-            raise ValueError('custom menu preview: payload %s was not applied' % payload)
-        elf = self._require_versioned_artifact(payload, 'elf')
-        calculate = self._elf_symbol_addr(elf, symbol) | 1
+        calculate = self._payload_callback_addr(payload, symbol)
         self.custom_menu_previews.append((source_id, target_id, calculate))
 
     def mop_bitmask(self, *modes):
@@ -735,14 +741,29 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         data = b''.join(struct.pack('<4H', *rule) for rule in self.custom_menu_conditions)
         self.asf.patch(data + b'\xff' * 8, off, checkempty=True)
 
+    def _payload_callback_addr(self, payload, symbol):
+        if payload not in self.applied_payloads:
+            raise ValueError("callback %s: payload %s was not applied" % (symbol, payload))
+        elf = self._require_versioned_artifact(payload, 'elf')
+        return self._elf_symbol_addr(elf, symbol) | 1
+
+    def _register_payload_callback(self, callbacks, payload, symbol):
+        callbacks.setdefault(self._payload_callback_addr(payload, symbol), payload)
+
+    def _write_callback_table(self, callbacks):
+        """Write function pointers to CCX and return the table's flash address."""
+        data = struct.pack('<%dI' % len(callbacks), *callbacks)
+        off = self.asf.find_ccx_ff_range_backwards(len(data), alignment=4)
+        self.asf.patch(data, off, checkempty=True)
+        return self.asf.FLASH_BASE + off
+
     def variable_callback_register(self, payload, symbol):
         """Assign a new descriptor callback ID to a payload function."""
         layout = self.cdx_hooks.get('callbacks')
         if layout is None:
             raise ValueError("variable callbacks: unsupported CDX version %s" % self.asf.cdx_ver)
         _, stock_count = layout
-        elf_path = self._require_versioned_artifact(payload, 'elf')
-        handler = self._elf_symbol_addr(elf_path, symbol) | 1
+        handler = self._payload_callback_addr(payload, symbol)
         if handler not in self.variable_callbacks:
             callback_id = stock_count + len(self.variable_callbacks)
             if callback_id > 0xff:
@@ -762,9 +783,8 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             callback_id = self.variable_callback_register(payload, symbol)
             self.asf.write_u8(off, callback_id)
         else:
-            elf_path = self._require_versioned_artifact(payload, 'elf')
-            handler = self._elf_symbol_addr(elf_path, symbol) | 1
-            self.variable_callback_handlers.setdefault(callback_id, {}).setdefault(handler, None)
+            handlers = self.variable_callback_handlers.setdefault(callback_id, {})
+            self._register_payload_callback(handlers, payload, symbol)
         return callback_id
 
     def patch_variable_callbacks(self):
@@ -809,10 +829,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
                 details.append("Variable callback[%d]: %d appended handlers at 0x%08X" %
                                (callback_id, len(handlers) - 2, callbacks[callback_id] & ~1))
 
-        data = struct.pack('<%dI' % len(callbacks), *callbacks)
-        off = self.asf.find_ccx_ff_range_backwards(len(data), alignment=4)
-        self.asf.patch(data, off, checkempty=True)
-        address = self.asf.FLASH_BASE + off
+        address = self._write_callback_table(callbacks)
 
         # The getter and its padding occupy the 12 bytes immediately before
         # the stock table. Replace ADR with LDR literal, retaining indexed lookup:
@@ -846,10 +863,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             hold_ms = 0
         if event == 7 and consume:
             raise ValueError("button hooks: Home+encoder must remain available to firmware")
-        if payload not in self.applied_payloads:
-            raise ValueError("button hooks: payload %s was not applied" % payload)
-        elf_path = self._require_versioned_artifact(payload, 'elf')
-        handler = self._elf_symbol_addr(elf_path, symbol) | 1
+        handler = self._payload_callback_addr(payload, symbol)
         if (event, handler) in self.button_handlers:
             raise ValueError("button hooks: duplicate handler for %s" % event_name)
         if consume and any(code == event and flags & 1 for (code, _), (flags, _) in
@@ -1557,20 +1571,16 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         flash, _ = self._inject_payload('learn_targets', data, abi=abi)
         self._custom_detail(self._payload_detail('learn_targets', len(data), flash))
         self.button_hook_add('start_stop', 'learn_targets', 'learn_targets_stop_button', consume=True)
-        page_site, default_site, timer_sites = self.LEARN_TARGETS_HOOK_SITES[self.asf.cdx_ver]
+        self.gui_inactivity_request_add('page', 'learn_targets', 'learn_targets_active')
+        self.gui_inactivity_request_add('clinical', 'learn_targets', 'learn_targets_active')
+        page_site, default_site = self.LEARN_TARGETS_HOOK_SITES[self.asf.cdx_ver]
         getter = self._elf_symbol_addr(elf, 'variable_get_by_id') & ~1
-        inactivity = self._elf_symbol_addr(elf, 'gui_inactivity_filter') & ~1
         self._custom_detail(self._patch_thumb_bl_checked(
             page_site, self._encode_thumb_bl(page_site, getter),
             self._elf_symbol_addr(elf, 'learn_targets_page_hook'), 'learning page selection'))
         self._custom_detail(self._patch_thumb_bl_checked(
             default_site, bytes.fromhex('90f82010'),
             self._elf_symbol_addr(elf, 'learn_targets_default_hook'), 'learning default page'))
-        for site in timer_sites:
-            self._custom_detail(self._patch_thumb_bl_checked(
-                site, self._encode_thumb_bl(site, inactivity),
-                self._elf_symbol_addr(elf, 'learn_targets_inactivity'),
-                'learning inactivity filter'))
 
     def custom_patch_settings_squarewave(self):
         """Expose the squarewave runtime switch and pass its var_id to the payload."""
@@ -3063,6 +3073,30 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         hw2 = 0xD000 | (J1 << 13) | (J2 << 11) | imm11
         return struct.pack('<HH', hw1, hw2)
 
+    def gui_inactivity_request_add(self, timer, payload, symbol):
+        """Restart the selected GUI timer while a registered predicate is true."""
+        callbacks = self.gui_inactivity_requests.setdefault(timer, {})
+        self._register_payload_callback(callbacks, payload, symbol)
+
+    def patch_gui_inactivity(self):
+        if not self.gui_inactivity_requests:
+            return PatchOutcome.skip("no GUI inactivity requests")
+        name = 'gui_inactivity'
+        data, _, elf = self._load_versioned_payload(name, required=True)
+        abi = {}
+        for timer, requests in self.gui_inactivity_requests.items():
+            address = self._write_callback_table([*requests, 0])
+            abi['gui_%s_requests' % timer] = struct.pack('<I', address)
+        flash, _ = self._inject_payload(name, data, abi=abi)
+        details = [self._payload_detail(name, len(data), flash)]
+        original = self._elf_symbol_addr(elf, 'gui_inactivity_filter')
+        for timer in self.gui_inactivity_requests:
+            site = self.cdx_hooks['inactivity'][timer]
+            target = self._elf_symbol_addr(elf, 'gui_%s_inactivity' % timer)
+            details.append(self._patch_thumb_bl_checked(
+                site, self._encode_thumb_bl(site, original), target, 'GUI %s inactivity' % timer))
+        return PatchOutcome.ok(None, *details)
+
     def enable_keep_backlight(self):
         """Enable the standalone encoder hold; installation follows registration."""
         self.keep_backlight_enabled = True
@@ -3070,11 +3104,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
 
     def keep_backlight_request_add(self, payload, symbol):
         """Register a no-argument predicate returning nonzero to keep the screen on."""
-        if payload not in self.applied_payloads:
-            raise ValueError("keep backlight: payload %s was not applied" % payload)
-        elf_path = self._require_versioned_artifact(payload, 'elf')
-        handler = self._elf_symbol_addr(elf_path, symbol) | 1
-        self.keep_backlight_requests.setdefault(handler, payload)
+        self._register_payload_callback(self.keep_backlight_requests, payload, symbol)
         self.keep_backlight_enabled = True
 
     def patch_keep_backlight(self):
@@ -3095,15 +3125,12 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             return PatchOutcome.skip("unsupported CDX version %s" % self.asf.cdx_ver)
         name = 'keep_backlight'
         data, _, elf_path = self._load_versioned_payload(name)
-        flash, _ = self._inject_payload(name, data)
-        details = [self._payload_detail(name, len(data), flash)]
+        abi = {}
         if self.keep_backlight_requests:
-            registry = struct.pack('<%dI' % (len(self.keep_backlight_requests) + 1),
-                                   *self.keep_backlight_requests, 0)
-            off = self.asf.find_ccx_ff_range_backwards(len(registry), alignment=4)
-            self.asf.patch(registry, off, checkempty=True)
-            slot = self._elf_symbol_addr(elf_path, 'keep_backlight_requests')
-            self.asf.write_u32(slot - self.asf.FLASH_BASE, self.asf.FLASH_BASE + off)
+            address = self._write_callback_table([*self.keep_backlight_requests, 0])
+            abi['keep_backlight_requests'] = struct.pack('<I', address)
+        flash, _ = self._inject_payload(name, data, abi=abi)
+        details = [self._payload_detail(name, len(data), flash)]
         for site, original, replacement in zip(
                 sites[self.asf.cdx_ver],
                 ('pwm_controller_init', 'backlight_output_timeout_update'),
@@ -3114,6 +3141,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
                 site, self._encode_thumb_bl(site, original), target, 'keep backlight'))
         self.button_hook_add('encoder_hold', name, 'keep_backlight_toggle',
                              consume=True, on_release=False)
+        self.gui_inactivity_request_add('page', name, 'keep_backlight_hold_page')
         return PatchOutcome.ok(None, *details)
 
     def patch_graph_keep_screen_on(self):
@@ -3808,6 +3836,9 @@ def run_patcher(args, detail_log=None):
         args, detail_log)
     apply_reported_patch(
         'keep-backlight', patches.patch_keep_backlight,
+        args, detail_log)
+    apply_reported_patch(
+        'gui-inactivity', patches.patch_gui_inactivity,
         args, detail_log)
     apply_reported_patch(
         'patch-button-hooks', patches.patch_button_hooks,

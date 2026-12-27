@@ -1,4 +1,7 @@
 /* Keep-awake requests from features and front-panel button feedback. */
+#include "s10_vars.h"
+#include "therapy_screen.h"
+
 typedef unsigned char u8;
 typedef void (*method_t)(void);
 typedef int (*request_t)(void);
@@ -29,6 +32,7 @@ struct keep_state {
 };
 
 extern void *malloc(unsigned size);
+extern int variable_get_by_id(int);
 extern void pwm_controller_init(struct pwm *pwm);
 extern struct pwm *pwm_controller_get(void);
 extern void backlight_output_timeout_update(void *ctx);
@@ -95,13 +99,22 @@ static void apply_feedback(struct pwm *pwm, struct keep_state *state)
     }
 }
 
-static int requested(void)
+static int requested(const struct keep_state *state)
 {
+    if (state && state->manual)
+        return 1;
     if (keep_backlight_requests)
         for (const request_t *entry = keep_backlight_requests; *entry; ++entry)
             if ((*entry)())
                 return 1;
     return 0;
+}
+
+int keep_backlight_hold_page(void)
+{
+    return requested(get_state(pwm_controller_get())) &&
+           variable_get_by_id(VAR_ID_ZRM) == 4 &&
+           is_therapy_page(variable_get_by_id(VAR_ID_ZMD));
 }
 
 /* Hook the timeout call, before stock ambient and output updates. Each request
@@ -114,7 +127,7 @@ void start(void *ctx)
     struct pwm *pwm = pwm_controller_get();
     struct keep_state *state = get_state(pwm);
     int pending = state && state->pending;
-    int keep = (state && state->manual) || requested();
+    int keep = requested(state);
 
     /* State 3 is Lumis alarm indication. Leave its output policy in charge. */
     if (backlight[0] <= 2 && (pending || keep)) {
