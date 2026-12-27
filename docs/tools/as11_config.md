@@ -13,6 +13,7 @@
   - [Time input](#time-input)
 - [Options](#options)
 - [Connection](#connection)
+  - [AirMini on macOS](#airmini-on-macos)
 - [Commands](#commands)
   - [get](#get)
   - [set](#set)
@@ -107,6 +108,30 @@ the first pair. `devices scan --timeout` instead controls scan duration.
 `can0`, `vcan0`, and `slcan0` select SocketCAN. Serial targets such as
 `/dev/ttyACM0`, `/dev/ttyUSB0`, and `COM3` select SLCAN. Waveshare requires
 explicit selection. The same syntax applies to [AS11_DEVICE](#environment).
+
+### AirMini on macOS
+
+Set up the AirMini once:
+
+1. Press the Bluetooth button on the AirMini and connect it in System Settings >
+   Bluetooth.
+2. Run `system_profiler SPBluetoothDataType` and note the MAC address of the
+   AirMini.
+3. Pair with `as11_config.py`, replacing `AA:BB:CC:DD:EE:FF` with that address:
+
+   ```sh
+   as11_config.py devices pair mini-spp:AA:BB:CC:DD:EE:FF
+   ```
+
+   At the `AirMini FIG passkey` prompt, enter the 4-digit code printed on the
+   back of the AirMini.
+
+Each time a command connects to the AirMini, including `devices pair`, you'll be
+prompted to press the Bluetooth button on the device and then hit Return in the
+terminal.
+
+If you remove the AirMini from System Settings, repeat these steps to re-pair
+the device.
 
 ## Commands
 
@@ -301,6 +326,7 @@ and use the `name` field as `DATA_ID`, for example `UsageEvents-TherapyStatusEve
 The stderr summary lists accepted IDs (`valid=`) and completed IDs (`complete=`).
 Exit status `0` means all accepted IDs finished, even if the device rejected
 other IDs. A timeout returns `1` and leaves any data already written to stdout.
+All stored 25 Hz data can take 15 minutes; use `--notification-timeout 3600`.
 
 ```sh
 as11_config.py -d mini-spp:travel logged-data UsageEvents-TherapyStatusEvent --from-time=-1d > usage.ndjson
