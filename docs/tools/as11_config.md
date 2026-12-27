@@ -308,7 +308,7 @@ as11_config.py -d ble:as11 subscribe UsageEvents-TherapyStatusEvents --duration 
 ### logged-data
 
 ```text
-logged-data DATA_ID [DATA_ID ...] [--from-time TIME] [--notification-timeout SECONDS]
+logged-data DATA_ID [DATA_ID ...] [--from-time TIME] [--notification-timeout SECONDS] [--progress]
 ```
 
 Download AirMini history with `GetLoggedData`. Pass one or more exact
@@ -322,11 +322,13 @@ and use the `name` field as `DATA_ID`, for example `UsageEvents-TherapyStatusEve
 |--------|---------|---------|
 | `--from-time TIME` | Earliest record time for all requested IDs; see [Time input](#time-input) | `2008-01-01T00:00:00.001Z` |
 | `--notification-timeout SECONDS` | Time to collect notifications after the RPC response | `60` |
+| `--progress` | Show the current item, record time, and count on stderr if it is a terminal | Off |
 
 The stderr summary lists accepted IDs (`valid=`) and completed IDs (`complete=`).
 Exit status `0` means all accepted IDs finished, even if the device rejected
 other IDs. A timeout returns `1` and leaves any data already written to stdout.
-All stored 25 Hz data can take 15 minutes; use `--notification-timeout 3600`.
+All stored 25 Hz data can take 15 minutes; use
+`--notification-timeout 3600 --progress`.
 
 ```sh
 as11_config.py -d mini-spp:travel logged-data UsageEvents-TherapyStatusEvent --from-time=-1d > usage.ndjson
