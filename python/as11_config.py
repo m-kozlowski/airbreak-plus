@@ -30,6 +30,7 @@ import sys
 import time
 from collections import Counter
 from contextlib import nullcontext
+from datetime import timedelta
 from pathlib import Path
 
 
@@ -811,19 +812,33 @@ MAX_25HZ_SAMPLES = 30 * 3600 * 25
 
 
 def _show_progress(text: str = "") -> None:
-    width = (os.get_terminal_size(sys.stderr.fileno()).columns or 80) - 1
+    try:
+        columns = os.get_terminal_size(sys.stderr.fileno()).columns
+    except OSError:
+        columns = 0
+    width = (columns or 80) - 1
     eprint(f"{text[:width]:<{width}}", end="\r", flush=True)
 
 
 def _show_logged_data_progress(entry: dict, counts: Counter) -> None:
     data_id = entry["dataId"]
     periodic, events = entry.get("periodic") or {}, entry.get("events") or []
-    counts[data_id] += len(periodic.get("values") or events)
-    reached = periodic.get("startTime") or (events[-1].get("time", "") if events else "")
+    count = len(periodic.get("values") or events)
+    if not count:
+        return
+    counts[data_id] += count
+    if events:
+        reached = events[-1].get("time", "")
+        unit = "events"
+    else:
+        reached = periodic.get("startTime", "")
+        if reached and "interval" in periodic:
+            elapsed = timedelta(seconds=(count - 1) * periodic["interval"])
+            reached = (parse_flex_datetime(reached) + elapsed).isoformat()
+        unit = "samples"
     amount = f"{counts[data_id]:,}"
     if data_id.startswith("Diagnostic25HzPeriodic-"):
         amount += f" of up to about {MAX_25HZ_SAMPLES:,}"
-    unit = "events" if "events" in entry else "samples"
     _show_progress(f"{reached[:16]} {data_id.split('-')[-1]} {amount} {unit}")
 
 
@@ -840,7 +855,7 @@ def cmd_logged_data(args: argparse.Namespace) -> int:
             for entry in message["params"]["data"]:
                 try:
                     _show_logged_data_progress(entry, counts)
-                except (AttributeError, LookupError, TypeError):
+                except (AttributeError, LookupError, TypeError, ValueError, OverflowError):
                     pass  # a malformed entry must not stop the download
 
     with connect_transport(args) as transport:
