@@ -1,9 +1,10 @@
 """AirMini FIG/JSON-RPC transport over Bluetooth Classic RFCOMM.
 
-The implementation uses Linux's native RFCOMM socket API and therefore does
-not require PyBluez.  Bluetooth bonding (the link-level PIN exchange) is left
-to the operating system; this module implements the separate FIG SRP pairing
-and encrypted-session restore used by the application protocol.
+The implementation uses Linux's native RFCOMM socket API, or IOBluetooth on
+macOS, and therefore does not require PyBluez.  Bluetooth bonding (the
+link-level PIN exchange) is left to the operating system; this module
+implements the separate FIG SRP pairing and encrypted-session restore used by
+the application protocol.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import logging
 import re
 import socket
 import struct
+import sys
 import threading
 import time
 from typing import Callable
@@ -52,6 +54,16 @@ def resolve_addr(target: str | None = None) -> str:
     )
 
 
+WRONG_PASSKEY = "wrong passkey; check the 4-digit code on the AirMini"
+KEY_REJECTED = "the AirMini rejected the saved key; run `devices pair mini-spp:...` again"
+
+
+def _login_error(method: str, error: dict, rejected: str) -> TransportError:
+    if error.get("message") == "VerificationFailure":
+        return TransportError(rejected)
+    return TransportError(f"{method} failed: {error}")
+
+
 class AirMiniSppTransport:
     """Synchronous AirMini JSON-RPC transport over an RFCOMM stream."""
 
@@ -81,6 +93,7 @@ class AirMiniSppTransport:
         self._responses: dict[int, dict] = {}
         self._pending_ids: set[int] = set()
         self._reader_error: BaseException | None = None
+        self._disconnecting = False
         self._reader_thread: threading.Thread | None = None
         self._stop_reader = threading.Event()
         self._notification_handler = None
@@ -110,6 +123,9 @@ class AirMiniSppTransport:
     def _new_socket(self) -> socket.socket:
         if self._socket_factory is not None:
             return self._socket_factory()
+        if sys.platform == "darwin":
+            from airmini_macos import MacRfcommSocket
+            return MacRfcommSocket()
         required = ("AF_BLUETOOTH", "BTPROTO_RFCOMM")
         if any(not hasattr(socket, name) for name in required):
             raise TransportError(
@@ -132,6 +148,7 @@ class AirMiniSppTransport:
             self._socket = sock
             self._stop_reader.clear()
             self._reader_error = None
+            self._disconnecting = False
             self._reader_thread = threading.Thread(
                 target=self._reader_loop,
                 name="airmini-rfcomm-reader",
@@ -175,6 +192,7 @@ class AirMiniSppTransport:
         if (self._socket is not None and self._authenticated
                 and self._reader_error is None):
             try:
+                self._disconnecting = True
                 # Tell the Bluetooth module this is an intentional shutdown.
                 # Closing RFCOMM without this can make it treat the lost link
                 # as transient and immediately try to reconnect to the host.
@@ -238,7 +256,8 @@ class AirMiniSppTransport:
         except BaseException as exc:
             if not self._stop_reader.is_set():
                 self._reader_error = exc
-                log.warning("AirMini RFCOMM reader stopped: %s", exc)
+                if not self._disconnecting:
+                    log.warning("AirMini RFCOMM reader stopped: %s", exc)
         finally:
             with self._response_condition:
                 self._response_condition.notify_all()
@@ -417,9 +436,7 @@ class AirMiniSppTransport:
             raise_rpc_error=False,
         )
         if "error" in confirmation:
-            raise RuntimeError(
-                f"ConfirmKeyExchange failed: {confirmation['error']}"
-            )
+            raise _login_error("ConfirmKeyExchange", confirmation["error"], WRONG_PASSKEY)
         result = confirmation.get("result", {})
         nonce = result.get("nonce")
         server_proof = result.get("serverConfirmation")
@@ -451,7 +468,7 @@ class AirMiniSppTransport:
             raise_rpc_error=False,
         )
         if "error" in response:
-            raise RuntimeError(f"RequestSession failed: {response['error']}")
+            raise _login_error("RequestSession", response["error"], KEY_REJECTED)
         result = response.get("result", {})
         challenge = result.get("challenge")
         nonce = result.get("nonce")
@@ -472,9 +489,7 @@ class AirMiniSppTransport:
             raise_rpc_error=False,
         )
         if "error" in confirmation:
-            raise RuntimeError(
-                f"CheckSessionIntegrity failed: {confirmation['error']}"
-            )
+            raise _login_error("CheckSessionIntegrity", confirmation["error"], KEY_REJECTED)
         confirmation_result = confirmation.get("result")
         if (not isinstance(confirmation_result, dict)
                 or confirmation_result.get(

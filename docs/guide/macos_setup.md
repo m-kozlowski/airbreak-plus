@@ -59,6 +59,7 @@ source venv/bin/activate
 |---|---|
 | Building Air11 firmware | `python3 -m pip install cryptography` |
 | Air11 over Bluetooth | `python3 -m pip install bleak cryptography` |
+| AirMini over Bluetooth | `python3 -m pip install cryptography pyobjc-framework-IOBluetooth` |
 | Air10 UART or an Air11 SLCAN adapter | `python3 -m pip install pyserial` |
 
 For the OpenOCD console, also install a Telnet client with

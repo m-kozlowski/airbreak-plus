@@ -28,6 +28,7 @@ import math
 import os
 import sys
 import time
+from collections import Counter
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -805,23 +806,57 @@ def cmd_subscribe(args: argparse.Namespace) -> int:
     return 0
 
 
+# The AirMini keeps the latest 30 hours of its 25 Hz signals.
+MAX_25HZ_SAMPLES = 30 * 3600 * 25
+
+
+def _show_progress(text: str = "") -> None:
+    width = (os.get_terminal_size(sys.stderr.fileno()).columns or 80) - 1
+    eprint(f"{text[:width]:<{width}}", end="\r", flush=True)
+
+
+def _show_logged_data_progress(entry: dict, counts: Counter) -> None:
+    data_id = entry["dataId"]
+    periodic, events = entry.get("periodic") or {}, entry.get("events") or []
+    counts[data_id] += len(periodic.get("values") or events)
+    reached = periodic.get("startTime") or (events[-1].get("time", "") if events else "")
+    amount = f"{counts[data_id]:,}"
+    if data_id.startswith("Diagnostic25HzPeriodic-"):
+        amount += f" of up to about {MAX_25HZ_SAMPLES:,}"
+    unit = "events" if "events" in entry else "samples"
+    _show_progress(f"{reached[:16]} {data_id.split('-')[-1]} {amount} {unit}")
+
+
 def cmd_logged_data(args: argparse.Namespace) -> int:
     """Download AirMini logged data and emit matching notifications as NDJSON."""
     from airmini_logged_data import collect_logged_data
 
+    show_progress = args.progress and sys.stderr.isatty()
+    counts: Counter = Counter()
+
     def emit(message: dict) -> None:
         print(json.dumps(message, separators=(",", ":")), flush=True)
+        if show_progress:
+            for entry in message["params"]["data"]:
+                try:
+                    _show_logged_data_progress(entry, counts)
+                except (AttributeError, LookupError, TypeError):
+                    pass  # a malformed entry must not stop the download
 
     with connect_transport(args) as transport:
-        result = collect_logged_data(
-            transport,
-            args.data_ids,
-            from_time=args.from_time,
-            rpc_timeout=args.timeout,
-            notification_timeout=args.notification_timeout,
-            on_notification=emit,
-            retain_notifications=False,
-        )
+        try:
+            result = collect_logged_data(
+                transport,
+                args.data_ids,
+                from_time=args.from_time,
+                rpc_timeout=args.timeout,
+                notification_timeout=args.notification_timeout,
+                on_notification=emit,
+                retain_notifications=False,
+            )
+        finally:
+            if show_progress:
+                _show_progress()
     valid = ",".join(result.valid_data_ids)
     completed = ",".join(result.complete_data_ids)
     eprint(
@@ -1550,6 +1585,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--notification-timeout", type=positive_float_arg, default=60.0,
         help="seconds to collect asynchronous log notifications",
     )
+    logged.add_argument("--progress", action="store_true",
+                        help="show the data received so far on stderr")
     logged.set_defaults(func=cmd_logged_data)
 
     sp = sub.add_parser(
