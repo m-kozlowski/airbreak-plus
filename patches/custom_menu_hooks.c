@@ -346,9 +346,9 @@ void custom_menu_hook_common(void *list, void *item, unsigned return_pc)
 }
 
 /* Sets VIS from the entry's modes and hide conditions, and, when the entry
- * has grey-out conditions, EDT from those: a non-editable row is greyed out.
- * The EDT setter is only mapped for SX567; the patcher allows grey-out there
- * only.
+ * has disable conditions, EDT from those (a non-editable row is shown greyed
+ * out). The EDT setter is only mapped for SX567; the patcher allows disable
+ * conditions there only.
  */
 static void custom_menu_set_state(u16 var_id, int visible, int editable)
 {
@@ -363,23 +363,28 @@ static void custom_menu_set_state(u16 var_id, int visible, int editable)
 	variable_handler_release(ctx);
 }
 
-/* 1 when all applicable conditions of one kind hold (hide conditions for
- * grey = 0, grey-out conditions for grey = 1); -1 when there are no grey-out
- * conditions to apply.
+/* Hide conditions (disable = 0): 1 when all that apply in this mode hold.
+ * Disable conditions (disable = 1): -1 when the entry has none at all, so
+ * EDT is left alone; otherwise 1 when all that apply in this mode hold. An
+ * entry with disable conditions is made editable again in modes where none
+ * of them apply, so EDT cannot stay cleared after a mode switch.
  */
-static int custom_menu_conditions_match(u16 var_id, u32 mode_bit, unsigned grey)
+static int custom_menu_conditions_match(u16 var_id, u32 mode_bit, unsigned disable)
 {
 	const custom_menu_condition_t *condition = custom_menu_conditions();
-	int match = grey ? -1 : 1;
+	int match = disable ? -1 : 1;
 	if (!condition)
 		return match;
 	for (; condition->item_id != 0xffff; condition++) {
-		if (condition->item_id != var_id || !(condition->mode_mask & mode_bit) ||
-		    (condition->nonzero >> 1) != grey)
+		if (condition->item_id != var_id ||
+		    !(condition->flags & CUSTOM_MENU_CONDITION_DISABLE) != !disable)
 			continue;
-		if ((variable_get_by_id(condition->source_id) != 0) != (condition->nonzero & 1))
-			return 0;
 		match = 1;
+		if (!(condition->mode_mask & mode_bit))
+			continue;
+		if ((variable_get_by_id(condition->source_id) != 0) !=
+		    !!(condition->flags & CUSTOM_MENU_CONDITION_NONZERO))
+			return 0;
 	}
 	return match;
 }
