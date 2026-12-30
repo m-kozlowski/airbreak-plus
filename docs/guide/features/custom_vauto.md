@@ -30,10 +30,9 @@ settings and does not add a timed backup rate.
 | Custom VAuto On, ASV Max above zero, FL Boost zero | Custom pressure shape with breath-by-breath adaptive boost |
 | Custom VAuto On, ASV Max and FL Boost above zero | Custom pressure shape with both boosts; at each moment the larger one applies, they do not add |
 
-VAuto PS set to zero bypasses the custom wrapper. The device continues to run
-the stock VAuto controller with zero pressure support: EPAP remains under stock
-VAuto control, while custom pressure shaping, adaptive boost, FL Boost,
-expiratory relief, pre-trigger assist, and Custom T/C are disabled.
+With PS at 0.0, VAuto uses stock pressure control even when Custom VAuto is
+On. ASV Max, ASV Sens, EPS, Exh. Shape, FL Boost and Custom T/C are greyed
+out until PS is raised. Their values are retained.
 
 ## Controls
 
@@ -230,11 +229,6 @@ FL Boost and ASV Max side by side:
 | Inhale shape | Steeper, front-loaded curve | Same curve as the base shape, only higher |
 | Both on | The larger of the two applies; they do not add | |
 | Max IPAP, EPAP | Not capped by Max IPAP; EPAP unchanged | Not capped by Max IPAP; EPAP unchanged |
-
-Custom VAuto needs a positive PS: with PS at 0.0 the controller leaves the stock
-VAuto shape in place and FL Boost has no effect. The FL Boost row is therefore
-greyed out (visible but not editable) while PS is 0.0 and editable again when PS
-is raised. The stored setting is kept. Grey-out needs the SX567 firmware.
 
 ### Expiration and pre-trigger assist
 

@@ -747,11 +747,12 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             if vid not in entries or entries[vid] & self.CUSTOM_MENU_MODE_KEEP_VISIBILITY:
                 raise ValueError(
                     "custom menu conditions: var_id 0x%04X must have framework-managed visibility" % vid)
-        size = (len(self.custom_menu_conditions) + 1) * 8
-        off = self._custom_settings_reserve_tail(size, 4)
-        self.custom_menu_conditions_addr = off
         data = b''.join(struct.pack('<4H', *rule) for rule in self.custom_menu_conditions)
-        self.asf.patch(data + b'\xff' * 8, off, checkempty=True)
+        # An all-FF terminator would look like free space to the CCX allocator.
+        data += struct.pack('<4H', 0xffff, 0, 0, 0)
+        off = self.asf.find_ccx_ff_range_backwards(len(data), alignment=4)
+        self.asf.patch(data, off, checkempty=True)
+        self.custom_menu_conditions_addr = off
 
     def _payload_callback_addr(self, payload, symbol):
         if payload not in self.applied_payloads:
@@ -1414,8 +1415,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             before=stock('VTS'))
         for var in (max_var, sens_var, eps_var, shape_var, fl_var, tc_var):
             self.custom_menu_add_condition(var, vauto_var, self.mop_bitmask('VAuto'))
-        # With PS 0 the wrapper falls back to stock VAuto, so FL Boost has no effect: disable the row.
-        self.custom_menu_add_condition(fl_var, 'SPT', self.mop_bitmask('VAuto'), disable=True)
+            self.custom_menu_add_condition(var, 'SPT', self.mop_bitmask('VAuto'), disable=True)
         self.custom_menu_add_condition(tc_var, 'EBE', self.mop_bitmask('S'), nonzero=False)
 
         # Patch the prebuilt wrapper's ABI slots instead of coupling its source to
