@@ -44,7 +44,7 @@ out until PS is raised. Their values are retained.
 | EPS | `RDH` | 0.0 to 3.0 cmH2O, step 0.2 | 0.0 cmH2O | Therapy | VAuto | Maximum exhale relief below EPAP; zero disables relief | 1.0 cmH2O |
 | Exh. Shape | `RDW` | 0 to 7, step 1 | 0 | Therapy | VAuto | Higher values retain more support during the expiratory descent | 0 |
 | FL Boost | `RTI` | 0.0 to 5.0 cmH2O, step 0.2 | 0.0 cmH2O | Therapy | VAuto | Adds support during sustained flow limitation; zero disables it | Off |
-| Custom T/C | `RPH` | Off, On | Off | Therapy | S, ST, VAuto, PAC | Uses custom multi-signal trigger and flow-shape cycle decisions | On where supported by the runtime path |
+| Custom T/C | `RPH` | Off, On | Off | Therapy | S, ST, VAuto, PAC | Uses custom multi-signal trigger and flow-shape cycle decisions | On |
 
 Firmware variable assignments and persistence are listed in the
 [custom settings registry](../../custom_settings.md#assignments).
@@ -58,9 +58,6 @@ ASV Sens uses these controller multipliers:
 | Med | 1.00 |
 | High | 1.25 |
 | Very High | 1.50 |
-
-Ti Min remains a normal VAuto timing setting. It is not used as the Custom VAuto
-enable switch.
 
 ## Therapy behavior
 
@@ -154,7 +151,7 @@ The adaptive response is stabilized by:
 | Two-stage moving reference | Limits how strongly one breath can change the reference curve |
 | Early-inspiration limiting | Gradually enables the adaptive factor at the start of inspiration |
 | Boost engagement limiting | Limits the first breaths when adaptive boost engages or re-engages |
-| Post-large-breath dampening | Temporarily lowers the neutral comparison range after an unusually large breath |
+| Post-large-breath dampening | Temporarily requests less support after an unusually large breath |
 
 ### Flow-limitation boost
 

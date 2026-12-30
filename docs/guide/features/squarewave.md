@@ -29,7 +29,7 @@ breath volume falls or expiration time increases. If expiration continues for
 1.2 seconds, the target returns to EPAP. It remains capped at the configured
 IPAP throughout the breath.
 
-The S EasyBreathe runtime path does not use the Square Wave handler.
+With EasyBreathe On, S uses the stock waveform.
 
 <details>
 <summary>Pressure shaping through a breath</summary>

@@ -2,7 +2,7 @@
 
 At the start of therapy, the heated tube normally reaches its temperature
 within minutes, while the humidifier plate takes much longer to heat the water.
-Until then the air is warm but dry. This optional patch (SX567 only) holds
+Until then the air is warm but dry. This optional patch holds
 the tube back while the humidifier warms up.
 
 ## Enabling
@@ -19,8 +19,6 @@ setting: the patch is the switch. To turn it off, build and flash without it.
   sooner.
 - [Min Tube](#min-tube) is chosen when patching. The
   [plate coupling](#plate-coupling) is fixed at 0.27.
-- Humid Start does not use the fonts: the requirement is only for free space
-  in the firmware, which font repacking provides.
 
 ## How it works
 

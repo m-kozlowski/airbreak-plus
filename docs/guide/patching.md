@@ -27,7 +27,7 @@ This builds compiled patches and produces following images:
 
 | Output | Content |
 |--------|---------|
-| `build/stm32-patched.bin` | unlocked stock-ish |
+| `build/stm32-patched.bin` | Unlocked modes and settings with stock therapy algorithms |
 | `build/stm32-plus.bin` | Custom VAuto, ASV backup-rate control, Square Wave, Fall Time, ST iBR, iVAPS AutoEPAP |
 
 The additional features in `plus` have runtime controls in the clinical menu.
@@ -65,7 +65,7 @@ All patches below are **enabled by default** unless noted.
 | Unlock pressure range | Expands standard pressure settings to 1.0-30.0 cmH2O | `--patch-unlock-uilimits` |
 | Unlock ASV PS range | Expands ASV/ASVAuto pressure support to 0-25 cmH2O, allows Max PS below Min PS + 5, and raises fixed ASV EPAP to the device pressure limit | `--patch-asv-ps-range` |
 | Lower ASV pressure cap | Lets the ASV pressure cap be lowered from the factory maximum down to 10 cmH2O. Off by default. | `--patch-adjustable-mcp` |
-| Unlock iVAPS PS range | Clears ZLL, removing the additional 8 cmH2O Max PS minimum with AutoEPAP; skipped when ZLL is absent | `--patch-ivaps-ps-range` |
+| Unlock iVAPS PS range | Removes the additional 8 cmH2O minimum for Max PS in iVAPS with AutoEPAP. Lumis only. | `--patch-ivaps-ps-range` |
 
 ### Therapy data and reporting
 
@@ -89,7 +89,7 @@ All patches below are **enabled by default** unless noted.
 | Color palette | Applies custom color scheme | `--patch-custom-palette` |
 | [Backlight adaptation](features/backlight.md) | Continuously adjusts LCD and button brightness to ambient light | `--patch-fw-backlight` |
 | [Keep backlight](features/general.md#keep-backlight) | Hold the dial to toggle screen keep-awake | `--patch-keep-backlight` |
-| [Header clock](features/general.md#header-clock) | Adds Clock in Configuration to show time on Home and therapy screens | `--patch-header-clock` |
+| [Header clock](features/general.md#header-clock) | Adds Clock in Options to show time on Home and therapy screens | `--patch-header-clock` |
 | [Custom settings](../custom_settings.md) | Exposes menu settings for active compiled payloads and optional features | `--patch-custom-settings` |
 | [Target humidity](features/general.md#target-humidity) | Adjusts target humidity in Auto and Manual; adds a menu control with custom settings | `--patch-target-rh`, with `--target-rh PERCENT` (default 85) |
 
@@ -107,7 +107,7 @@ These payloads require `arm-none-eabi-gcc` and are off by default unless noted.
 | `--patch-st-ibr y` | Add [adaptive backup timing in ST](features/general.md#st-ibr) through custom settings |
 | `--patch-learn-targets` | Add [Learn Targets](features/general.md#learn-targets), which calculates iVAPS therapy targets from breathing; requires custom settings. Enabled by default. |
 | `--patch-autoepap y` | Add [iVAPS AutoEPAP](features/general.md#ivaps-autoepap); requires font repacking and expanded heap |
-| `--patch-humid-start y` | Add [Humid Start](features/humid_start.md), which holds the heated tube back while the humidifier warms up; no menu setting, SX567 only, requires font repacking; `--humid-start-min-tube DEGC` sets the [Min Tube](features/humid_start.md#min-tube) temperature (16-30, default 16) |
+| `--patch-humid-start y` | Add [Humid Start](features/humid_start.md), which holds the heated tube back while the humidifier warms up; requires font repacking |
 
 Example with custom VAuto:
 ```
@@ -118,13 +118,13 @@ Example with custom VAuto:
 
 | Patch | What it does | Switch |
 |-------|-------------|--------|
-| Expand heap | Adds about 13.5 KiB of runtime allocation space on SX567 firmware | `--patch-expand-heap` |
+| Expand heap | Adds about 13.5 KiB of runtime allocation space | `--patch-expand-heap` |
 | Repack fonts | Frees over 36 KiB of flash for patches without changing the available characters or their appearance | `--patch-font-repack` |
 | Bypass integrity check | Disables firmware integrity checks that prevent boot on CRC mismatch | `--patch-integrity-check` |
 | Bypass PSU check | Disables power supply ID check at startup | `--patch-bypass-psuid` |
 | UART dump/restore | Adds flash dump and EEPROM dump/restore over UART | `--patch-blx-dump` |
 | UART metadata | Reports live-stream layouts and custom-settings menu metadata through `G C` | `--patch-uart-stream-schema` |
-| Replacement LCD | Adds the ILI9325/ILI9328 LCD driver | `--patch-fw-lcd` |
+| Replacement LCD | Adds the ILI9325/ILI9328 LCD driver. Off by default. | `--patch-fw-lcd` |
 
 ## Selecting patches
 
