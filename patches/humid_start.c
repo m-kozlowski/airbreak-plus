@@ -4,9 +4,9 @@
  * starts, long before the plate has heated the water, so early air is warm and
  * dry. While the plate warms, cap the tube setpoint where the estimated moisture
  * the chamber adds (humidity_model.h) gives the target RH, and let the stock
- * model aim for WARMUP_REFERENCE so the plate heats at full power and the water
- * warms sooner. The cap is never below the Min Tube setting (at least 16 degC,
- * the lowest tube setting).
+ * model aim above HTS, so the plate gets extra power and the water warms
+ * sooner: the further the cap is below HTS, the more. The cap is never below
+ * the Min Tube setting (at least 16 degC, the lowest tube setting).
  *
  * The cap ends once it reaches HTS or the warm-up time limit expires. A plate
  * that rises only slowly is still heating the water, so the cap keeps
@@ -37,6 +37,10 @@ enum {
     SENSOR_AMBIENT_RH = 0x14 / 4,
     /* The climate controller stores its sensors at +0x14 and inputs at +0x28. */
     SENSORS_TO_INPUTS = 0x14,
+    /* The tube's PI controller sits at +0x4c of the climate controller, which
+     * is 0x24 above its inputs; its integral term (a float) is at +0x10. The
+     * patcher checks this layout for each version. */
+    INPUTS_TO_TUBE_PI_INTEGRAL = 0x24 + 0x10,
     CLIMATE_MODE_AUTO = 1,
     SAMPLE_MS = 60000,
     IDLE_MS = 60000,
@@ -45,25 +49,27 @@ enum {
     STATE_MAGIC = 0x50555754,
 };
 
-/* The temperature the stock humidity model aims for while the tube is capped
- * and keeping up with the cap, degC: the stock Manual reference for the
- * highest humidity level with a heated tube. Above every tube setting, so the
- * model asks for full heater power; the stock plate limit (about 63-68 degC)
- * still applies. After warm-up the model aims for HTS during the hand-off, then
- * stock.
+/* The highest temperature the stock humidity model is asked to aim for, degC:
+ * the stock Manual reference for the highest humidity level with a heated tube.
+ * While capping, the model aims as far above HTS as the cap is below it, up to
+ * this; the stock plate limit (about 63-68 degC) still applies.
  */
 #define WARMUP_REFERENCE 37.0f
-/* How far the measured tube may fall below the cap before the boost stops,
- * degC. The plate and tube heaters share one power budget (about 97%), so a
- * plate at full power can leave the tube too little to follow the rising cap.
- * While the tube is further behind, the model aims for HTS instead, so the
- * plate asks for less and the tube gets the power to catch up.
+/* The plate and tube heaters share one power budget (about 97%), so extra plate
+ * power can leave the tube too little to follow the rising cap. The extra
+ * fades out as the tube falls behind the cap: all of it up to BOOST_LAG - 1
+ * degC behind, none from BOOST_LAG on. It fades instead of switching because a
+ * switch made the plate power flip between about 45 % and 80 %.
  */
-#define BOOST_LAG 1.0f
+#define BOOST_LAG 1.5f
 /* How close the measured tube must get to HTS before the stock reference
  * temperature takes over again, degC.
  */
 #define HANDOFF_MARGIN 1.0f
+/* How far the setpoint must be above the measured tube, degC, before a
+ * negative PI integral is cleared (see start()).
+ */
+#define PI_RESET_GAP 0.5f
 
 /* Cloning the inputs vtable lets both hooks find this state from their own
  * object without reserving a writable global.
@@ -89,6 +95,10 @@ struct state {
     /* The tube setting and target RH last seen; a change restarts the check. */
     float setpoints;
     struct humidity_coeffs coeffs;
+    /* The reference temperature the humidity model is given while capping or
+     * in the hand-off, degC: HTS plus the boost, or HTS in the hand-off.
+     */
+    float reference;
 };
 
 extern void *malloc(unsigned size);
@@ -143,11 +153,29 @@ static struct state *state_of(struct obj *inputs, int create)
     return s;
 }
 
-/* The climate selector alone does not distinguish Tube Temp Off. */
-static int auto_with_tube_heat(struct obj *inputs)
+/* Humidifier active, Auto climate and tube heat on; the climate selector
+ * alone does not distinguish Tube Temp Off.
+ */
+static int applies(struct obj *inputs)
 {
-    return call_i(inputs, INPUT_TUBE_HEAT_ENABLED) &&
+    return call_i(inputs, INPUT_HUMIDIFIER_ACTIVE) &&
+           call_i(inputs, INPUT_TUBE_HEAT_ENABLED) &&
            call_i(inputs, INPUT_CLIMATE_MODE) == CLIMATE_MODE_AUTO;
+}
+
+/* The stock tube PI winds its integral down while the setpoint is below the
+ * tube (down to -1/0.06, about -17, at the floor), five times faster than it
+ * recovers once the setpoint rises above the tube again: after a low setpoint
+ * the heater stayed at 0 % for 1 to 3 minutes (live log, 2026-12-20). While the
+ * tube is capped or handed off, a negative integral is cleared once the
+ * setpoint returned is clearly above the tube, so the heater starts at once.
+ * Otherwise the tube PI is left as stock. The patcher checks the layout.
+ */
+static void clear_pi(struct obj *inputs, float set, int tube)
+{
+    float *integral = (float *)((u8 *)inputs + INPUTS_TO_TUBE_PI_INTEGRAL);
+    if (*integral < 0.0f && set * 10.0f > tube + 10.0f * PI_RESET_GAP)
+        *integral = 0.0f;
 }
 
 /* Replaces the climate inputs' tube-setpoint getter (HTS, degC). */
@@ -181,16 +209,18 @@ float start(struct obj *inputs)
     s->capping = s->done && s->capped &&
                  tube < set * 10.0f - 10.0f * HANDOFF_MARGIN &&
                  !millisecond_timer_expired(s->sample, HANDOFF_MS);
-    if (s->done || !call_i(inputs, INPUT_HUMIDIFIER_ACTIVE) ||
-            !auto_with_tube_heat(inputs))
+    s->reference = set;
+    if (!applies(inputs))
         return set;
+    if (s->done)
+        goto out;
 
     float ambient = call_f(sensors, SENSOR_AMBIENT_T);
     if (millisecond_timer_expired(s->sample, SAMPLE_MS)) {
         millisecond_timer_init(s->sample, 0);
         if (++s->minutes >= MAX_MINUTES) {
             finish(s);
-            return set;
+            goto out;
         }
     }
 
@@ -204,7 +234,7 @@ float start(struct obj *inputs)
      */
     if (!(outlet >= 0.0f)) {
         finish(s);
-        return set;
+        goto out;
     }
     /* The floor is the Min Tube setting (16..30, checked by the patcher), not
      * the ambient reading: the sensor sits in the warm case, and a floor above
@@ -216,14 +246,22 @@ float start(struct obj *inputs)
                                              (float)humid_start_min_tube_c, set);
     if (limit + 0.01f >= set) {
         finish(s);
-        return set;
+        goto out;
     }
-    /* 2 boosts the plate; 1 (also the hand-off) aims for HTS, here because
-     * the tube lags the cap and needs the power to catch up.
-     */
-    s->capping = 2 - (tube < limit * 10.0f - 10.0f * BOOST_LAG);
+    float boost = WARMUP_REFERENCE - set;
+    if (set - limit < boost)
+        boost = set - limit;
+    float share = BOOST_LAG - (limit - tube * 0.1f);
+    if (share < 1.0f)
+        boost = share > 0.0f ? boost * share : 0.0f;
+    s->reference = set + boost;
+    s->capping = 1;
     s->capped = 1;
-    return limit;
+    set = limit;
+out:
+    if (s->capping)
+        clear_pi(inputs, set, tube);
+    return set;
 }
 
 /* Replaces the sensors' humidity-model reference temperature. */
@@ -231,7 +269,7 @@ float humid_start_reference(struct obj *sensors)
 {
     struct obj *inputs = (struct obj *)((u8 *)sensors + SENSORS_TO_INPUTS);
     struct state *s = state_of(inputs, 0);
-    if (s && s->capping && auto_with_tube_heat(inputs))
-        return s->capping == 2 ? WARMUP_REFERENCE : climate_tube_setpoint_get(inputs);
+    if (s && s->capping && applies(inputs))
+        return s->reference;
     return climate_reference_temperature_get(sensors);
 }

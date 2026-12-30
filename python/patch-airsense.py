@@ -2691,6 +2691,26 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             if self.asf.read_u32(offset) not in (original, target):
                 raise ValueError('patch_humid_start: unexpected %s pointer at 0x%X' % (stock, offset))
             hooks.append((offset, original, target, stock))
+        # The payload clears the tube PI integral at inputs + 0x34. The climate
+        # controller constructor stores its inputs at +0x28, builds the tube PI
+        # at +0x4c and passes it on; the PI constructor zeroes the integral at
+        # +0x10 last. (add.w r0,r4,#0x4c site, PI constructor)
+        site, pi_ctor = {
+            'SX567-0302': (0xeb3e6, 0x080df702),
+            'SX567-0305': (0xebbe2, 0x080dfef2),
+            'SX567-0306': (0xebafe, 0x080dfe0e),
+            'SX567-0401': (0xebd5e, 0x080e006e),
+            'SX567-0402': (0xebfd6, 0x080e02e6),
+        }.get(self.asf.cdx_ver, (None, None))
+        if site is None:
+            raise ValueError('patch_humid_start: no tube PI layout for %s' % self.asf.cdx_ver)
+        add_pi = bytes.fromhex('04 f1 4c 00')
+        if (self.asf.read_bytes(site - 0x16, 2) != bytes.fromhex('a0 62') or
+                self.asf.read_bytes(site, 8) != add_pi + self._encode_thumb_bl(site + 4, pi_ctor) or
+                self.asf.read_bytes(site + 0x58, 6) != add_pi + bytes.fromhex('02 90') or
+                self.asf.read_bytes(pi_ctor - self.asf.FLASH_BASE + 2, 14) !=
+                bytes.fromhex('01 60 00 21 41 60 81 60 c1 60 01 61 70 47')):
+            raise ValueError('patch_humid_start: unexpected tube PI layout at 0x%X' % site)
 
         flash, _ = self._inject_payload('humid_start', data)
         details = [self._payload_detail('humid_start', len(data), flash)]
