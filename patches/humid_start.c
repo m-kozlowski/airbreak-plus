@@ -95,8 +95,10 @@ struct state {
     /* The tube setting and target RH last seen; a change restarts the check. */
     float setpoints;
     struct humidity_coeffs coeffs;
-    /* How far above HTS the model aims, degC; 0 during the hand-off. */
-    float boost;
+    /* The reference temperature the humidity model is given while capping or
+     * in the hand-off, degC: HTS plus the boost, or HTS in the hand-off.
+     */
+    float reference;
 };
 
 extern void *malloc(unsigned size);
@@ -207,7 +209,7 @@ float start(struct obj *inputs)
     s->capping = s->done && s->capped &&
                  tube < set * 10.0f - 10.0f * HANDOFF_MARGIN &&
                  !millisecond_timer_expired(s->sample, HANDOFF_MS);
-    s->boost = 0.0f;
+    s->reference = set;
     if (!applies(inputs))
         return set;
     if (s->done)
@@ -252,7 +254,7 @@ float start(struct obj *inputs)
     float share = BOOST_LAG - (limit - tube * 0.1f);
     if (share < 1.0f)
         boost = share > 0.0f ? boost * share : 0.0f;
-    s->boost = boost;
+    s->reference = set + boost;
     s->capping = 1;
     s->capped = 1;
     set = limit;
@@ -268,6 +270,6 @@ float humid_start_reference(struct obj *sensors)
     struct obj *inputs = (struct obj *)((u8 *)sensors + SENSORS_TO_INPUTS);
     struct state *s = state_of(inputs, 0);
     if (s && s->capping && applies(inputs))
-        return climate_tube_setpoint_get(inputs) + s->boost;
+        return s->reference;
     return climate_reference_temperature_get(sensors);
 }
