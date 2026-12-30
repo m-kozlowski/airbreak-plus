@@ -25,8 +25,13 @@ typedef struct {
 	unsigned short item_id;
 	unsigned short source_id;
 	unsigned short mode_mask;
-	unsigned short nonzero;
+	unsigned short flags; /* CUSTOM_MENU_CONDITION_* */
 } custom_menu_condition_t;
+
+/* The source must be nonzero (set) or zero (clear). */
+#define CUSTOM_MENU_CONDITION_NONZERO 0x0001u
+/* A failing condition disables the row (clears EDT) instead of hiding it. */
+#define CUSTOM_MENU_CONDITION_DISABLE 0x0002u
 
 typedef struct {
 	unsigned short source_id, target_id;

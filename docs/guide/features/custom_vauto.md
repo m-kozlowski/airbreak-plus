@@ -25,13 +25,15 @@ settings and does not add a timed backup rate.
 | Configuration | Pressure behavior |
 |---------------|-------------------|
 | Custom VAuto Off | Complete stock VAuto pressure behavior |
-| Custom VAuto On, ASV Max zero | Custom inspiratory and expiratory pressure shape without adaptive boost |
-| Custom VAuto On, ASV Max above zero | Custom pressure shape with breath-by-breath adaptive boost |
+| Custom VAuto On, ASV Max zero, FL Boost zero | Custom inspiratory and expiratory pressure shape without any boost |
+| Custom VAuto On, ASV Max zero, FL Boost above zero | Custom pressure shape plus FL Boost while flow limitation is sustained |
+| Custom VAuto On, ASV Max above zero, FL Boost zero | Custom pressure shape with breath-by-breath adaptive boost |
+| Custom VAuto On, ASV Max and FL Boost above zero | Custom pressure shape with both boosts; at each moment the larger one applies, they do not add |
 
 VAuto PS set to zero bypasses the custom wrapper. The device continues to run
 the stock VAuto controller with zero pressure support: EPAP remains under stock
-VAuto control, while custom pressure shaping, adaptive boost, expiratory relief,
-pre-trigger assist, and Custom T/C are disabled.
+VAuto control, while custom pressure shaping, adaptive boost, FL Boost,
+expiratory relief, pre-trigger assist, and Custom T/C are disabled.
 
 ## Controls
 
@@ -42,6 +44,7 @@ pre-trigger assist, and Custom T/C are disabled.
 | ASV Sens | `RXM` | Very Low, Low, Med, High, Very High | Med | Therapy | VAuto | Scales the adaptive controller response | Med |
 | EPS | `RDH` | 0.0 to 3.0 cmH2O, step 0.2 | 0.0 cmH2O | Therapy | VAuto | Maximum exhale relief below EPAP; zero disables relief | 1.0 cmH2O |
 | Exh. Shape | `RDW` | 0 to 7, step 1 | 0 | Therapy | VAuto | Higher values retain more support during the expiratory descent | 0 |
+| FL Boost | `RTI` | 0.0 to 5.0 cmH2O, step 0.2 | 0.0 cmH2O | Therapy | VAuto | Adds support during sustained flow limitation; zero disables it | Off |
 | Custom T/C | `RPH` | Off, On | Off | Therapy | S, ST, VAuto, PAC | Uses custom multi-signal trigger and flow-shape cycle decisions | On where supported by the runtime path |
 
 Firmware variable assignments and persistence are listed in the
@@ -76,7 +79,7 @@ stock final pressure limiter.
 | Expiration | Stock pressure return toward EPAP | Custom downslope with adjustable exhale relief |
 | Trigger preparation | Stock response | May add up to 0.4 cmH2O of pre-trigger pressure assist |
 | Trigger and cycle decisions | Configured stock thresholds | Stock thresholds or Custom T/C decisions |
-| Final pressure | Limited by Max IPAP | Adaptive boost can exceed the selected Max IPAP; see Pressure limits |
+| Final pressure | Limited by Max IPAP | Adaptive boost and FL Boost can exceed the selected Max IPAP; see Pressure limits |
 | Backup rate | None | None |
 | Reported mode | VAuto | VAuto |
 
@@ -154,6 +157,85 @@ The adaptive response is stabilized by:
 | Boost engagement limiting | Limits the first breaths when adaptive boost engages or re-engages |
 | Post-large-breath dampening | Temporarily lowers the neutral comparison range after an unusually large breath |
 
+### Flow-limitation boost
+
+Why: flow limitation means the upper airway partly narrows during the inhale.
+Flow levels off into a flat top while breathing effort continues. The breath
+often still moves close to its usual volume, so the volume-based adaptive boost
+sees little to react to. Because its reference follows recent breaths, a long
+stretch of flow-limited breathing also becomes the new normal for it. Stock
+VAuto responds to flow limitation by raising EPAP, slowly and only up to
+Max IPAP - PS. FL Boost reacts on the inspiratory side within a few breaths,
+using the flow-limitation index the firmware already computes.
+
+FL Boost adds pressure support while the device reports sustained inspiratory
+flow limitation, independent of the volume-based adaptive boost. It reads the
+firmware's fuzzy flow-limitation index (`FFL`, reported as `FlowLim.2s`,
+0.00 to 1.00) once per breath, at the start of inspiration. `FFL` is already
+the firmware's moving average over the last 3 breaths. FL Boost smooths it
+further with a fast attack and a slow release:
+
+```text
+rate  = 0.15 if FFL > level else 0.03
+level = level + rate * (FFL - level)
+fl_ps = FL Boost * clamp((level - 0.05) / (0.25 - 0.05), 0, 1)
+```
+
+Because `FFL` spreads one flattened breath over the next 3 readings, a single
+mildly flattened breath (below about 0.4 on its own) adds nothing. One fully
+flattened breath adds about 40% of the setting, reached on the third breath
+after it, which then fades over about 30 breaths. Sustained flow limitation
+reaches the full setting within a few breaths (about 8 breaths at a steady
+flow limitation of 0.4). The
+slow release fades the support over a few minutes after flow limitation clears,
+so the boost does not switch off as soon as it starts working. From a level of
+0.25 it takes about 17 breaths to fall from full to half the setting. After
+strong flow limitation the level sits higher, so full support holds first:
+about 15 more breaths from a level of 0.4, about 45 from 1.0.
+
+<p align="center">
+  <img src="../../images/custom-vauto-fl-boost.png" alt="FL Boost level and support over breaths, and its inhale shape next to the base shape and an adaptive boost" width="640">
+</p>
+
+The boost rises along the same curve as the rest of the inhale pressure, so it
+arrives no faster than the base shape, and is added to it:
+
+```text
+base_fl(x) = base(x) + fl_ps * clamp(x, 0, 1)
+```
+
+When ASV Max is above zero, the larger of the two boosts applies; they do not
+add:
+
+```text
+support(x) = max(base_fl(x), min(adaptive_shape(x), base(x) + ASV Max))
+```
+
+Like the adaptive boost, FL Boost raises the peak
+support used for the expiratory downslope, reduces EPS relief through the
+`peak_support - PS` term, and can exceed the selected Max IPAP. FL Boost is
+not limited by ASV Max.
+
+The patch marks `FFL` as a runtime source so the firmware computes it in
+VAuto even when the extra-modes patch is not applied.
+
+FL Boost and ASV Max side by side:
+
+| | Adaptive boost (ASV Max) | FL Boost |
+|---|---|---|
+| Reacts to | Inspired volume below the recent reference | The firmware's flow-limitation index (`FFL`) |
+| When it decides | Within the breath, about every 50 ms | Once per breath, at the start of inspiration |
+| Memory | Reference follows recent breaths, so a lasting change becomes normal | Builds up over a few breaths, fades over minutes |
+| Amount | Controller output scaled by ASV Sens, up to ASV Max | Setting times the smoothed level, up to FL Boost |
+| Inhale shape | Steeper, front-loaded curve | Same curve as the base shape, only higher |
+| Both on | The larger of the two applies; they do not add | |
+| Max IPAP, EPAP | Not capped by Max IPAP; EPAP unchanged | Not capped by Max IPAP; EPAP unchanged |
+
+Custom VAuto needs a positive PS: with PS at 0.0 the controller leaves the stock
+VAuto shape in place and FL Boost has no effect. The FL Boost row is therefore
+greyed out (visible but not editable) while PS is 0.0 and editable again when PS
+is raised. The stored setting is kept. Grey-out needs the SX567 firmware.
+
 ### Expiration and pre-trigger assist
 
 The expiratory downslope uses the largest support reached during inspiration.
@@ -230,9 +312,16 @@ Exhale relief cannot lower the base pressure target below 4 cmH2O. If the stock
 target is already lower during a transition, Custom VAuto does not lower it
 further.
 
-Max IPAP limits the stock VAuto baseline. Adaptive support is added afterwards
-and can raise inspiratory pressure above the selected Max IPAP. ASV Max limits
-this addition relative to the custom base shape, not absolute IPAP.
+Max IPAP limits the stock VAuto baseline. In VAuto it also sets how high EPAP
+can rise: the pressure midpoint stops at Max IPAP - PS/2, so EPAP stops at
+Max IPAP - PS. Adaptive support and FL Boost are added after that limit and are
+not capped by Max IPAP. When the midpoint is at its ceiling, inspiratory
+pressure can reach Max IPAP plus the boost (up to 5 cmH2O for FL Boost). Set Max
+IPAP with that headroom in mind. EPAP is not raised by either boost.
+
+ASV Max limits the adaptive addition relative to the custom base shape, not
+absolute IPAP. FL Boost is limited by its own setting, at most 5 cmH2O, and not
+by ASV Max.
 
 The stock final limiter uses the upper allowed bound of the Max IPAP setting,
 not the value selected in the menu.

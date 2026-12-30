@@ -27,6 +27,7 @@ extern void *menu_create_numeric_var(void *storage, int var_id, int arg);
 extern void *menu_create_static_string(void *storage, int str_id);
 extern void variable_lookup_handler(void *ctx, int var_id, int arg);
 extern void variable_set_visible_from_handler(void *ctx, int visible);
+extern void variable_set_editable_from_handler(void *ctx, int editable);
 extern void variable_handler_release(void *ctx);
 extern int variable_get_by_id(int var_id);
 extern unsigned file_get_size(void *file);
@@ -344,27 +345,48 @@ void custom_menu_hook_common(void *list, void *item, unsigned return_pc)
 	scrollbar_add_item(list, item);
 }
 
-static void custom_menu_set_visible(u16 var_id, int visible)
+/* Sets VIS from the entry's modes and hide conditions, and, when the entry
+ * has disable conditions, EDT from those (a non-editable row is shown greyed
+ * out). The EDT setter is only mapped for SX567; the patcher allows disable
+ * conditions there only.
+ */
+static void custom_menu_set_state(u16 var_id, int visible, int editable)
 {
 	u32 ctx[16];
 
 	variable_lookup_handler(ctx, var_id, 0);
 	variable_set_visible_from_handler(ctx, visible);
+#if !defined(CDX_VER_0204) && !defined(CDX_VER_0205)
+	if (editable >= 0)
+		variable_set_editable_from_handler(ctx, editable);
+#endif
 	variable_handler_release(ctx);
 }
 
-static int custom_menu_conditions_match(u16 var_id, u32 mode_bit)
+/* Hide conditions (disable = 0): 1 when all that apply in this mode hold.
+ * Disable conditions (disable = 1): -1 when the entry has none at all, so
+ * EDT is left alone; otherwise 1 when all that apply in this mode hold. An
+ * entry with disable conditions is made editable again in modes where none
+ * of them apply, so EDT cannot stay cleared after a mode switch.
+ */
+static int custom_menu_conditions_match(u16 var_id, u32 mode_bit, unsigned disable)
 {
 	const custom_menu_condition_t *condition = custom_menu_conditions();
+	int match = disable ? -1 : 1;
 	if (!condition)
-		return 1;
+		return match;
 	for (; condition->item_id != 0xffff; condition++) {
-		if (condition->item_id != var_id || !(condition->mode_mask & mode_bit))
+		if (condition->item_id != var_id ||
+		    !(condition->flags & CUSTOM_MENU_CONDITION_DISABLE) != !disable)
 			continue;
-		if ((variable_get_by_id(condition->source_id) != 0) != condition->nonzero)
+		match = 1;
+		if (!(condition->mode_mask & mode_bit))
+			continue;
+		if ((variable_get_by_id(condition->source_id) != 0) !=
+		    !!(condition->flags & CUSTOM_MENU_CONDITION_NONZERO))
 			return 0;
 	}
-	return 1;
+	return match;
 }
 
 void custom_menu_apply_mode_visibility(void)
@@ -386,8 +408,9 @@ void custom_menu_apply_mode_visibility(void)
 			continue;
 		int visible = (entry->mode_mask & CUSTOM_MENU_MODE_BITS & mode_bit) != 0;
 		if (visible)
-			visible = custom_menu_conditions_match(entry->item_id, mode_bit);
-		custom_menu_set_visible(entry->item_id, visible);
+			visible = custom_menu_conditions_match(entry->item_id, mode_bit, 0);
+		custom_menu_set_state(entry->item_id, visible,
+				      custom_menu_conditions_match(entry->item_id, mode_bit, 1));
 	}
 }
 
