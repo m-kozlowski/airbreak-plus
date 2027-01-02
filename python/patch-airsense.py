@@ -748,9 +748,8 @@ class ASFirmwarePatches(CompiledPayloadMixin):
                 raise ValueError(
                     "custom menu conditions: var_id 0x%04X must have framework-managed visibility" % vid)
         data = b''.join(struct.pack('<4H', *rule) for rule in self.custom_menu_conditions)
-        # An all-FF terminator would look like free space to the CCX allocator.
-        data += struct.pack('<4H', 0xffff, 0, 0, 0)
-        off = self.asf.find_ccx_ff_range_backwards(len(data), alignment=4)
+        data += b'\xff' * 8
+        off = self.asf.allocate_ccx(len(data))
         self.asf.patch(data, off, checkempty=True)
         self.custom_menu_conditions_addr = off
 
@@ -766,7 +765,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
     def _write_callback_table(self, callbacks):
         """Write function pointers to CCX and return the table's flash address."""
         data = struct.pack('<%dI' % len(callbacks), *callbacks)
-        off = self.asf.find_ccx_ff_range_backwards(len(data), alignment=4)
+        off = self.asf.allocate_ccx(len(data))
         self.asf.patch(data, off, checkempty=True)
         return self.asf.FLASH_BASE + off
 
@@ -833,7 +832,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             for callback_id, handlers in chains.items():
                 # A local adapter supplies immutable chain context. No RAM slot
                 # is shared between callbacks, including nested invocations.
-                off = self.asf.find_ccx_ff_range_backwards(thunk_size + len(handlers) * 4, alignment=4)
+                off = self.asf.allocate_ccx(thunk_size + len(handlers) * 4)
                 adapter = bytearray(template)
                 struct.pack_into('<I', adapter, list_slot, self.asf.FLASH_BASE + off + thunk_size)
                 self.asf.patch(adapter + struct.pack('<%dI' % len(handlers), *handlers),
@@ -902,7 +901,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         registry = b''.join(struct.pack('<IHHI', handler, event, flags, hold_ms)
                             for (event, handler), (flags, hold_ms) in self.button_handlers.items())
         registry += bytes(12)
-        off = self.asf.find_ccx_ff_range_backwards(len(registry), alignment=4)
+        off = self.asf.allocate_ccx(len(registry))
         self.asf.patch(registry, off, checkempty=True)
         flash, _ = self._inject_payload(name, data)
         self.asf.write_u32(registry_slot - self.asf.FLASH_BASE, self.asf.FLASH_BASE + off)
@@ -1146,7 +1145,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         if self.custom_menu_previews:
             previews = b''.join(struct.pack('<HHI', *entry) for entry in self.custom_menu_previews)
             previews += b'\xff' * 8
-            off = self.asf.find_ccx_ff_range_backwards(len(previews), alignment=4)
+            off = self.asf.allocate_ccx(len(previews))
             self.asf.patch(previews, off, checkempty=True)
             abi['custom_menu_previews_addr'] = struct.pack('<I', self.asf.FLASH_BASE + off)
         if self.custom_menu_actions:
@@ -1157,7 +1156,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
                 if page not in (None, 'default') and destination < self.CUSTOM_MENU_PAGE_CONTAINER_BASE:
                     raise ValueError('custom menu action destination must be a generated page')
                 actions.extend(struct.pack('<3H2Bi', write, label, binding, destination, item, value))
-            off = self.asf.find_ccx_ff_range_backwards(len(actions), alignment=4)
+            off = self.asf.allocate_ccx(len(actions))
             self.asf.patch(actions, off, checkempty=True)
             abi['custom_menu_actions_addr'] = struct.pack('<I', self.asf.FLASH_BASE + off)
 
@@ -1242,7 +1241,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
             for entry in self.custom_menu_plan.dispatch)
         if dispatch_data:
             dispatch_data += b'\xff' * 8
-            off = self.asf.find_ccx_ff_range_backwards(len(dispatch_data), alignment=4)
+            off = self.asf.allocate_ccx(len(dispatch_data))
             self.asf.patch(dispatch_data, off, checkempty=True)
             self.asf.write_u32(dispatch_slot - self.asf.FLASH_BASE, self.asf.FLASH_BASE + off)
         for entry in self.custom_menu_plan.dispatch:
@@ -3470,8 +3469,7 @@ class ASFirmwarePatches(CompiledPayloadMixin):
         info_start = len(ranges) * 12
         bitmap_start = info_start + len(missing) * 8
         size = bitmap_start + sum(len(bitmap) for bitmap in bitmaps.values())
-        # Request alignment slack because the shared CCX allocator is byte-based.
-        off = (self.asf.find_ccx_ff_range_backwards(size + 3) + 3) & ~3
+        off = self.asf.allocate_ccx(size)
         address = self.asf.FLASH_BASE + off
         data = bytearray(size)
         info_pos, bitmap_pos = info_start, bitmap_start

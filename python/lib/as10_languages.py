@@ -18,13 +18,14 @@ MAX_TEXT_IDS = 0x8000  # Firmware loads text IDs as signed 16-bit values.
 class AS10LanguageFirmware(ASFirmware):
     """Read and validate the CCX string layout without a per-CDX address map."""
 
-    def __init__(self, path, data=None):
+    def __init__(self, path, data=None, *, ccx_claims=()):
         self.path = Path(path)
         data = self.path.read_bytes() if data is None else bytes(data)
         if len(data) != 0x100000:
             raise ValueError('expected a complete 1 MiB Air10 firmware image')
         with redirect_stdout(io.StringIO()):
             super().__init__(io.BytesIO(data), validate_crc=False)
+        self.ccx_claims.extend(ccx_claims)
         self.data = data
 
         self.g2 = self.globals_offset(2)
@@ -156,6 +157,11 @@ class AS10LanguageFirmware(ASFirmware):
                 self.available[first:last] = bytes(last - first)
                 self.reserved_ranges.append((self.start + first, self.start + last))
             pos = hi
+        # A patch can own erased bytes too, e.g. a table's trailing FF record.
+        for start, end in self.ccx_claims:
+            start = max(start, self.start)
+            if start < end:
+                self.available[start-self.start:end-self.start] = bytes(end - start)
         self.owned = covered
         return sum(covered), {key: strings[index] for key, index in indexes.items()}
 

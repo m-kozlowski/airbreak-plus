@@ -689,7 +689,7 @@ def patch_edf_merge(asf, verbose=False):
     abi = firmware_layout(asf, data, g)
     old_objects = stream_objects(data, g, abi)
     block, _ = build_merge_block(asf, data, g, abi, 0)
-    start = asf.find_ccx_ff_range_backwards(len(block), alignment=4) - asf.ccx_off
+    start = asf.allocate_ccx(len(block)) - asf.ccx_off
     block, layout = build_merge_block(asf, data, g, abi, start)
     if data[start:start + len(block)] != b'\xFF' * len(block):
         raise CCXMergeError("Merge allocation is not erased")

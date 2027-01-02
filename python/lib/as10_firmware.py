@@ -105,8 +105,7 @@ class ASFirmware(object):
         self._fw_string_edits = {}
         self._fw_string_base = None
         self._fw_string_added = 0
-        # CCX ranges handed out by find_ccx_ff_range_backwards(), as (start, end).
-        self.ccx_claims = []
+        self.ccx_claims = []  # Reserved file offsets [start, end).
 
         self.validate(validate_crc=validate_crc)
 
@@ -143,12 +142,8 @@ class ASFirmware(object):
             return None
         return end - off + 1
 
-    def find_ccx_ff_range_backwards(self, size, alignment=1):
-        """Claim an erased CCX range, excluding the region CRC.
-
-        Tables may hold 0xFF bytes of their own, such as terminators, so a
-        range that was handed out before is never handed out again.
-        """
+    def allocate_ccx(self, size, alignment=4):
+        """Reserve an aligned range of erased CCX bytes and return its file offset."""
         if size <= 0 or alignment <= 0:
             raise ValueError("CCX allocation size and alignment must be positive")
         limit = self.ccx_off + self.ccx_size - 2
@@ -463,7 +458,7 @@ class ASFirmware(object):
     def _string_tables(self):
         """Read the current g[2] tables with the language-arena reader."""
         from .as10_languages import AS10LanguageFirmware
-        return AS10LanguageFirmware('<patched image>', bytes(self.fw))
+        return AS10LanguageFirmware('<patched image>', bytes(self.fw), ccx_claims=self.ccx_claims)
 
     def fw_string_count(self):
         """Return the number of g[2] text IDs, including queued additions."""
