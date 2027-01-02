@@ -105,6 +105,8 @@ class ASFirmware(object):
         self._fw_string_edits = {}
         self._fw_string_base = None
         self._fw_string_added = 0
+        # CCX ranges handed out by find_ccx_ff_range_backwards(), as (start, end).
+        self.ccx_claims = []
 
         self.validate(validate_crc=validate_crc)
 
@@ -142,7 +144,11 @@ class ASFirmware(object):
         return end - off + 1
 
     def find_ccx_ff_range_backwards(self, size, alignment=1):
-        """Find an erased CCX range, excluding the region CRC."""
+        """Claim an erased CCX range, excluding the region CRC.
+
+        Tables may hold 0xFF bytes of their own, such as terminators, so a
+        range that was handed out before is never handed out again.
+        """
         if size <= 0 or alignment <= 0:
             raise ValueError("CCX allocation size and alignment must be positive")
         limit = self.ccx_off + self.ccx_size - 2
@@ -152,9 +158,14 @@ class ASFirmware(object):
             start = data.rfind(erased, self.ccx_off, limit)
             if start < 0:
                 break
-            if start % alignment == 0:
+            claimed = [begin for begin, end in self.ccx_claims if begin < start + size and start < end]
+            if claimed:
+                limit = min(claimed)
+            elif start % alignment == 0:
+                self.ccx_claims.append((start, start + size))
                 return start
-            limit = start - start % alignment + size
+            else:
+                limit = start - start % alignment + size
         raise ValueError("no CCX space for %d bytes (alignment %d)" % (size, alignment))
 
     def globals_offset(self, idx):
