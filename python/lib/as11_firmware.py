@@ -853,7 +853,8 @@ class S11Firmware(object):
         if self._conf_free is None:
             # Use the large gap between the tables and footer, not small FF
             # fields inside descriptors. Keep reservations even before writing.
-            runs = list(re.finditer(rb"\xff+", self.fw[self.CONF_OFF:self.CONF_CRC_OFF]))
+            trailer_start = self.CONF_CRC_OFF - AS11_SIGNATURE_SIZE - AS11_SIGNATURE_HEADER.size
+            runs = list(re.finditer(rb"\xff+", self.fw[self.CONF_OFF:trailer_start]))
             if not runs:
                 raise ValueError("CONF has no erased allocation space")
             gap = max(runs, key=lambda run: run.end() - run.start())
